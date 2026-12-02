@@ -27,9 +27,11 @@ def main():
         else:
             from matrix import publish
             publish(job)
-    elif mode in ("cost","h3"):
+    elif mode in ("cost","h3","carry"):
         if mode=="cost":
             from study_costs import run_from_plan
+        elif mode=="carry":
+            from study_funding_bound import run_from_plan
         else:
             from study_h3 import run_from_plan
         out=Path("scratch/diagnostics");out.mkdir(parents=True,exist_ok=True)

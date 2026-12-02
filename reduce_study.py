@@ -501,6 +501,12 @@ def reduce(plan, output):
                     "PIT_FOLLOWUP.csv lists candidates still awaiting direct truncated-input checks.\n")
             (output/"REVERSAL_ATLAS.md").write_text(txt, encoding="utf-8")
         conn.close()
+        if plan.get("cycle_expected_years"):
+            from study_cycles import run_from_verified
+            try:
+                result["cycles"]=run_from_verified(summaries,all_audit,receipts,plan["cycle_expected_years"],output)
+            except Exception as exc:
+                result["cycle_diagnostic_gap"]=f"{type(exc).__name__}: {exc}"
     (output/"REDUCTION_INPUTS.json").write_text(json.dumps(receipts, indent=2), encoding="utf-8")
     (output/"STUDY_REDUCTION.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result

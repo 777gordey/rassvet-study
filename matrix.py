@@ -112,8 +112,9 @@ def split_save(f,folder,stem):
     return split_save(f.iloc[:mid],folder,stem+"_a")+split_save(f.iloc[mid:],folder,stem+"_b")
 
 
-def publish(plan,*,prepared=None,publication=None):
+def publish(plan,*,prepared=None,publication=None,l3_worker=None):
     from study_layers import peer_context,enrich_minutes,load_layers,LAYER_GAPS
+    from study_l3_runs import empty_coverage
     sy,y,version=plan["symbol"],int(plan["year"]),plan["version"]
     role=plan["role"]; transfer=role=="transfer"
     tag=f"events-{version}-{sy}"
@@ -123,6 +124,11 @@ def publish(plan,*,prepared=None,publication=None):
     out=CACHE/"out"; out.mkdir(parents=True,exist_ok=True)
     base=inputs(plan) if prepared is None else prepared[0]
     markers=plan.get("markers",{})
+    native_seconds=version=="v2" and markers.get("L3",{}).get("status")=="OK"
+    seconds=empty_coverage("NO_VERIFIED_L3","no signed L3 input")
+    if native_seconds and publication is None and l3_worker is None:
+        identity=[plan,SHA,os.environ.get("GITHUB_RUN_ID","local"),os.environ.get("GITHUB_RUN_ATTEMPT","1")]
+        prefix="l3_"+hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:24]+"_"
     start=pd.Timestamp(f"{y}-01-01",tz="UTC"); end=min(start+pd.DateOffset(years=1),SEAL)
     peers=plan.get("peers",[])
     context=peer_context(sy,y,peers,minute_reader) if prepared is None else prepared[1]
@@ -161,19 +167,22 @@ def publish(plan,*,prepared=None,publication=None):
         path.unlink()
         bundle_number+=1; bundle_bytes=0; bundle_files.clear()
 
-    def upload_frame(frame,kind,tf,part=""):
+    def queue_file(path,kind,tf,rows):
         nonlocal bundle_bytes
+        if bundle_bytes+path.stat().st_size+20000>=1_890_000_000: flush()
+        with path.open("rb") as stream: h=hashlib.file_digest(stream,"sha256").hexdigest()
+        bundle_files.append((path,dict(symbol=sy,role=role,year=y,version=version,timeframe=tf,kind=kind,
+            rows=int(rows),sha256=h,feature_commit=plan.get("feature_commit",SHA),execution_commit=SHA)))
+        bundle_bytes+=path.stat().st_size+1024
+
+    def upload_frame(frame,kind,tf,part=""):
         if frame.empty: return
         stem=f"{kind}_{sy}_{version}_{y}_{tf}{part}"
         for path in split_save(frame,out,stem):
-            if bundle_bytes+path.stat().st_size+20000>=1_890_000_000: flush()
-            with path.open("rb") as stream: h=hashlib.file_digest(stream,"sha256").hexdigest()
-            bundle_files.append((path,dict(symbol=sy,role=role,year=y,version=version,timeframe=tf,kind=kind,
-                rows=int(pd.read_parquet(path,columns=[]).shape[0]),sha256=h,
-                feature_commit=plan.get("feature_commit",SHA),execution_commit=SHA)))
-            bundle_bytes+=path.stat().st_size+1024
+            queue_file(path,kind,tf,pd.read_parquet(path,columns=[]).shape[0])
 
-    def interval(raw,base_freq,timeframes,partition=""):
+    def interval(raw,base_freq,timeframes,partition="",upload_frame=upload_frame,matched=matched,end=end,
+                 closed_bars=closed_bars,barrier_labels=barrier_labels,label_events=label_events):
         step=1 if base_freq=="1s" else 60
         for tf in timeframes:
             bars=closed_bars(raw,tf,base_freq=base_freq)
@@ -238,6 +247,9 @@ def publish(plan,*,prepared=None,publication=None):
             matched.add(tf)
             print(f"{sy} {y} {tf} published {len(ev)} events",flush=True)
             gc.collect()
+    if l3_worker is not None:
+        l3_worker(interval)
+        return
     if version=="v1":
         base=enrich_minutes(markers,sy,y,base)
         interval(base,"1m",USE_FRAMES)
@@ -250,19 +262,7 @@ def publish(plan,*,prepared=None,publication=None):
         native_names=list(dict.fromkeys([*native_names,*(k for k in base if k not in raw_base.columns)]))
         native=base.loc[(base.index>=start)&(base.index<end),native_names]
         if not native.empty:upload_frame(native,"native","1m","_inputs")
-        # A UTC midnight is not a gap. Join contiguous verified days before
-        # detecting swings, settling targets or evaluating recursive features.
-        continuous=[]; number=0
-        for raw in load_layers(markers,sy,y,base):
-            if raw.empty: continue
-            if continuous and raw.index[0]-continuous[-1].index[-1]!=pd.Timedelta(seconds=1):
-                interval(pd.concat(continuous),"1s",("1s","5s","15s","30s"),f"_i{number:04}")
-                continuous=[]; number+=1
-            continuous.append(raw)
-        if continuous:
-            interval(pd.concat(continuous),"1s",("1s","5s","15s","30s"),f"_i{number:04}")
-        # Always include verified minute updates when the original v1 plan is
-        # available. Second-clock partitions above remain independent.
+        # Settle the minute edition independently of optional seconds.
         if source and any(isinstance(v,dict) and v.get("status")=="OK" for v in markers.values()):
             from study_layer_overlay import publish_minute_edition
             def reuse_member(record):
@@ -272,20 +272,59 @@ def publish(plan,*,prepared=None,publication=None):
                 enriched_target=base)
             if ok:
                 matched.update(overlay_frames)
-        if not overlay_frames and (source or not matched):
+        if not overlay_frames:
             if not markers: raise ValueError("no DATA layer for v2")
             raw=base
             has_native=any(k in native and native[k].notna().any() for k in ("open_interest","long_short_ratio","book_imbalance","premium_index","delta","large_buy_quote","large_sell_quote","large_trade_buy_notional","large_trade_sell_notional"))
-            if has_native:
+            if has_native or matched or native_seconds:
                 interval(raw,"1m",USE_FRAMES,"_minute_full" if source else "")
             elif not matched:
                 raise ValueError("v2 has no verified incremental observations")
+        if native_seconds:
+            from study_l3_runs import PublicationError, seconds_coverage
+            flush()
+            ledger=None
+            def input_days():
+                nonlocal ledger
+                for day in load_layers(markers,sy,y,base):
+                    if not transfer:
+                        if ledger is None:
+                            from study_second_funding import SecondFunding
+                            ledger=SecondFunding(plan)
+                        day=ledger.attach(day)
+                        missing=day["second_funding_missing"]
+                        if "funding_missing" in day:missing=np.maximum(day.funding_missing.fillna(1),missing)
+                        day["funding_missing"]=missing.astype("uint8")
+                    yield day
+            def receive(path,item):
+                tf=item["tf"];kind=item["kind"];part=item["part"]
+                dst=out/f"{kind}_{sy}_{version}_{y}_{tf}{part}.parquet"
+                if dst.exists():raise ValueError("Duplicate selected L3 member")
+                shutil.move(str(path),str(dst))
+                queue_file(dst,kind,tf,item["rows"])
+                if kind=="events":matched.add(tf)
+                if bundle_bytes>=96*1024**2:flush()
+            try:
+                seconds=seconds_coverage(input_days(),plan,context,receive)
+            except PublicationError:
+                raise
+            except Exception as exc:
+                if COUNTS["guard_blocked"]:raise
+                seconds=empty_coverage("FAILED",f"{type(exc).__name__}: {exc}"[:360])
+            seconds["native_funding"]=(ledger.receipt() if ledger is not None else
+                {"status":"FEATURES_ONLY" if transfer else "NO_NATIVE_TAPE_READ"})
     # A new listing may have zero fully observable events; disclose its coverage.
     flush()
     if not manifest and (base.index.year==y).sum()>240:
         raise RuntimeError("no eligible events were emitted")
     path=out/f"manifest_{sy}_{version}_{y}.csv"
     cols=["symbol","role","year","version","timeframe","kind","rows","sha256","asset_url","member","asset_sha256","byte_offset","byte_length","feature_commit","execution_commit"]
+    if native_seconds:
+        cols.append("seconds_coverage_status")
+        for row in manifest:
+            tf=row["timeframe"]
+            if tf in ("1s","5s","15s","30s"):
+                row["seconds_coverage_status"]=seconds["clocks"].get(tf,{}).get("status",seconds["status"])
     if overlay_frames:
         cols+=["alias_version","alias_manifest_sha256","overlay_v1_manifest_sha256","overlay_changed_ids"]
         for row in manifest:
@@ -295,8 +334,9 @@ def publish(plan,*,prepared=None,publication=None):
     pd.DataFrame(manifest,columns=cols).to_csv(path,index=False)
     guard_receipt=out/f"guards_{sy}_{version}_{y}.json"
     guard_receipt.write_text(json.dumps({"symbol":sy,"version":version,"year":y,"optional_layer_gaps":LAYER_GAPS,
-        "minute_overlay":{"source_manifest_sha256":source_pin,"timeframes":overlay_coverage},**COUNTS}))
-    writer(tag,[guard_receipt,path])
+        "seconds_coverage":seconds,"minute_overlay":{"source_manifest_sha256":source_pin,"timeframes":overlay_coverage},**COUNTS}))
+    writer(tag,[guard_receipt])
+    writer(tag,[path])
     print(json.dumps({"guard":COUNTS,"frames":sorted(matched),"files":len(manifest)}))
 
 

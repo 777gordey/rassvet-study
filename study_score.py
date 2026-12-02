@@ -422,9 +422,12 @@ def apply_gates(reg, n_null, n_shuffle_null, audit_results):
             raise ValueError("conflicting duplicate audit comparisons")
         a = unique_audits
         hits = a.loc[a.check.isin(["pit","pit_raw"]) & a["passed"].eq(True)].groupby("feature_id").size()
-        failures = a.loc[a["passed"].eq(False)].groupby("feature_id").size()
+        failing=a.loc[a["passed"].eq(False),"feature_id"]
+        failures=failing.str.split("::",n=1).str[-1].value_counts()
         reg["pit_passes"] = reg.feature_id.map(hits).fillna(0).astype(int)
-        reg["audit_mismatches"] = reg.feature_id.map(failures).fillna(0).astype(int)
+        # A failed feature is excluded throughout the joint registered family.
+        # A successful audit still has to support the actual edition's values.
+        reg["audit_mismatches"] = reg.feature_id.str.split("::",n=1).str[-1].map(failures).fillna(0).astype(int)
     usable = reg.pit_passes.gt(0) & reg.audit_mismatches.eq(0)
     for p in ["", "shuffle_"]:
         reg[p + "statistical_pass"] = (reg[p + "beats_noise"]
