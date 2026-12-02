@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 import duckdb
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import requests
 
 from sealed_data import SEAL, guard
@@ -205,6 +206,19 @@ def _write_h2(frames, output):
     tr = wide[wide.role.eq("training")]
     counts = tr.verdict.value_counts().to_dict()
     cohorts = {k:g.verdict.value_counts().to_dict() for k,g in tr.groupby("event_type")}
+    aggregate=tr.groupby(["version","timeframe","threshold","event_type"])[
+        ["n_slow_low","continues_slow_low","n_fast","continues_fast"]].sum().reset_index()
+    report_rows=["| Version | Clock | Swing | Observation | Slow & low continuations | Fast continuations | Difference (pp) | Direction |",
+                 "|---|---|---|---|---:|---:|---:|---|"]
+    for row in aggregate.itertuples(index=False):
+        slow=row.continues_slow_low/row.n_slow_low if row.n_slow_low else np.nan
+        fast=row.continues_fast/row.n_fast if row.n_fast else np.nan
+        diff=slow-fast
+        direction=("FOR" if diff>0 else "AGAINST" if diff<0 else "TIED" if diff==0 else "UNTESTED")
+        pp=f"{100*diff:+.2f}" if np.isfinite(diff) else "unavailable"
+        report_rows.append(f"| {row.version} | {row.timeframe} | {row.threshold} | {row.event_type} "
+            f"| {int(row.continues_slow_low)}/{int(row.n_slow_low)} | {int(row.continues_fast)}/{int(row.n_fast)} "
+            f"| {pp} | {direction} |")
     path.write_text(heading + "H2 compares closed pullback events. Strata are coin, year, timeframe "
         "threshold and event type. The onset cohort includes observations before a bounce. The "
         "bounce cohort is conditional on an initial recovery and does not include direct reversals. "
@@ -214,6 +228,8 @@ def _write_h2(frames, output):
         + f"Training strata: FOR {counts.get('FOR',0)}, AGAINST {counts.get('AGAINST',0)}, "
           f"TIED {counts.get('TIED',0)}, UNTESTED {counts.get('UNTESTED',0)}.\n\n"
         + "Per-cohort direction counts: "+json.dumps(cohorts,sort_keys=True)+".\n\n"
+        + "The table pools counts across coins and years within each displayed row.\n\n"
+        + "\n".join(report_rows) + "\n\n"
         + "See H2_BY_COIN_YEAR_TIMEFRAME.csv for all event counts, both rates and differences.\n",
         encoding="utf-8")
     return {"h2_strata": len(tr), "h2_stratum_directions": counts,"h2_by_event_type":cohorts}
@@ -272,7 +288,10 @@ def reduce(plan, output):
                     for kind in ("audit","h2"):
                         if inputs[kind]:
                             guard(end)
-                            frame = conn.execute("select * from "+_parquet(inputs[kind])).df()
+                            files=[p for p in inputs[kind] if pq.ParquetFile(p).metadata.num_rows]
+                            if not files:
+                                continue
+                            frame = conn.execute("select * from "+_parquet(files)).df()
                             if len(frame) and not frame.symbol.eq(symbol).all():
                                 raise ValueError(f"{kind} has records for a different symbol")
                             if kind == "audit" and len(frame):
@@ -415,9 +434,13 @@ def _selftest():
         assert merged["candidates"]==2*len(got) and merged["null_scores"]==200,merged
         assert jr.candidate_id.is_unique and jr.feature_id.nunique()==2
         assert set(jr.version)=={"v1","v2"} and merged["finality"]=="FINAL_JOINT"
+        from pit_followup import plan_followup
+        jobs=plan_followup(tmp/"joint",{"version":"joint","shards":shards})
+        assert len(jobs["jobs"])==2 and sum(len(r["targets"]) for r in jobs["jobs"])==4,jobs
         print(json.dumps({"synthetic":True,"ram_vs_disk_parity":True,"rows":len(got),
                           "null_scores":result["null_scores"],"h2_strata":result["h2_strata"],
-                          "joint_candidates":merged["candidates"],"joint_null":merged["null_scores"]}))
+                          "joint_candidates":merged["candidates"],"joint_null":merged["null_scores"],
+                          "raw_followup_jobs":len(jobs["jobs"])}))
 
 
 if __name__ == "__main__":

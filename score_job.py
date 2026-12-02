@@ -17,7 +17,7 @@ from matrix import CACHE,URL,SEAL,guard,fetch,bound,minute_reader,USE_FRAMES
 from ingest import put
 from study_score import score_batch,h2_counts
 from study_audit import audit_features
-from study_features import feature_metadata,closed_bars,feature_frame
+from study_features import feature_metadata,closed_bars,feature_frame,FIXED
 from study_events import ZIGZAG
 
 VERIFIED=set()
@@ -96,6 +96,12 @@ def score(plan):
         e=get_frame(tables,tf,"events")
         if e.empty: continue
         e=e[e.event_type.isin(["pullback_onset","pullback_bounce","cusum"])].sort_values("timestamp")
+        prev=e.feature_prev_timestamp
+        if tf=="1M":
+            adjacent=e.timestamp.eq(prev+pd.DateOffset(months=1))
+        else:
+            adjacent=(e.timestamp-prev).eq(pd.Timedelta(seconds=FIXED[tf]))
+        e.loc[~adjacent,"feature_prev_timestamp"]=pd.NaT
         if not (e.timestamp.dt.year==y).any(): continue
         meta=feature_metadata(tf); cols=list(meta)
         # Repeated closed timestamps across neighbouring year bundles should

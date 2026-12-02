@@ -23,11 +23,19 @@ def main():
     elif mode=="score":
         from score_job import score
         score(job)
+    elif mode=="pit":
+        from pit_followup import run_followup
+        outputs=run_followup(job,Path("scratch/proofs"))
+        put("events-"+job["version"]+"-"+job["symbol"],list(outputs))
     elif mode=="reduce":
         path=Path("reduction_plan.json")
         path.write_text(json.dumps(job))
         root=Path("results")
         subprocess.run([sys.executable,"reduce_study.py","--plan",str(path),"--out",str(root)],check=True)
+        if (root/"PIT_FOLLOWUP.csv").exists():
+            from pit_followup import plan_followup
+            follow=plan_followup(root,job,attempt=job.get("proof_attempt",0))
+            (root/"PIT_FOLLOWUP_JOBS.json").write_text(json.dumps(follow))
         for file in sorted(root.glob("*")):
             if file.is_file() and file.suffix in (".csv",".parquet",".md",".json"):
                 put(job["tag"],[file])

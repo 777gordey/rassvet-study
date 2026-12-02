@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pandas as pd
+from sealed_data import guard
 
 
 EMBARGO = pd.Timedelta(hours=4)
@@ -175,6 +176,9 @@ def score_batch(events, X, shifted_X, *, symbol, role, batch_id, timeframe,
     e = pd.DatetimeIndex(_stamp(events["label_end"]))
     if not t.is_monotonic_increasing or t.hasnans:
         raise ValueError("event timestamps must be valid and ordered")
+    guard(t.max())
+    if not e.isna().all():
+        guard(e.max())
     if np.any((e < t) & ~e.isna()):
         raise ValueError("label end precedes prediction")
     vals = X.to_numpy(copy=False)
@@ -417,7 +421,7 @@ def apply_gates(reg, n_null, n_shuffle_null, audit_results):
         if unique_audits.duplicated(idcols).any():
             raise ValueError("conflicting duplicate audit comparisons")
         a = unique_audits
-        hits = a.loc[a.check.eq("pit") & a["passed"].eq(True)].groupby("feature_id").size()
+        hits = a.loc[a.check.isin(["pit","pit_raw"]) & a["passed"].eq(True)].groupby("feature_id").size()
         failures = a.loc[a["passed"].eq(False)].groupby("feature_id").size()
         reg["pit_passes"] = reg.feature_id.map(hits).fillna(0).astype(int)
         reg["audit_mismatches"] = reg.feature_id.map(failures).fillna(0).astype(int)
@@ -505,11 +509,50 @@ def _benchmark(rows, columns):
                       "folds_bytes": int(scored.memory_usage(deep=True).sum())}))
 
 
+def _positive_control():
+    """Prove an intentionally predictable synthetic process can clear all gates."""
+    parts=[]
+    idx=pd.date_range("2020-01-02",periods=5*365,freq="D",tz="UTC")
+    for coin in range(3):
+        rng=np.random.default_rng(20261202+coin)
+        # A persistent exogenous state is visible before a noisy future outcome.
+        state=np.mod(np.cumsum(rng.random(len(idx))<.09),2).astype(float)
+        y=np.where(rng.random(len(idx))<.08,1-state,state)
+        e=pd.DataFrame(dict(timestamp=idx,label_end=idx+pd.Timedelta(hours=4),
+                            reverse=y,net_bp=100*y-16))
+        for batch in range(10):
+            fid="PERSISTENT_STATE" if batch==0 else f"DISTRACTOR_{batch}"
+            x=pd.DataFrame({fid:state if batch==0 else rng.standard_normal(len(idx))})
+            f=score_batch(e,x,x.shift(),symbol=f"SYNTH_{coin}",role="training",batch_id=f"block_{batch}",
+                          timeframe="1d",threshold="synthetic",target_year=None)
+            parts.append(f)
+    evidence=pd.DataFrame([dict(feature_id=("PERSISTENT_STATE" if i==0 else f"DISTRACTOR_{i}"),
+                          check="pit",passed=True) for i in range(10)])
+    reg,_,out=finalize(pd.concat(parts,ignore_index=True),evidence)
+    positive=reg[reg.feature_id=="PERSISTENT_STATE"].iloc[0]
+    assert positive.verdict=="KEEP" and out["null_scores"]==500, (positive.to_dict(),out)
+    broken=evidence.assign(passed=lambda d:d.feature_id!="PERSISTENT_STATE")
+    blocked,_,_=finalize(pd.concat(parts,ignore_index=True),broken)
+    assert blocked[blocked.feature_id=="PERSISTENT_STATE"].iloc[0].verdict=="KILL"
+    print(json.dumps({"synthetic":True,"control":"persistent observed Markov state",
+                      "null_scores":out["null_scores"],"real_keep":out["keep"],
+                      "shuffled_keep":out["shuffled_keep"],"state_auc":positive.AUC,
+                      "state_q":positive.q,"state_years":int(positive.years_same_sign),
+                      "state_coins":int(positive.coins_same_sign),"state_shift_retention":positive.shift_retention,
+                      "counterfactual_failed_PIT":"KILL"}))
+
+
 if __name__ == "__main__":
     import argparse
     p = argparse.ArgumentParser()
     p.add_argument("--benchmark", action="store_true")
+    p.add_argument("--positive-control",action="store_true")
     p.add_argument("--rows", type=int, default=100_000)
     p.add_argument("--columns", type=int, default=32)
     args = p.parse_args()
-    _benchmark(args.rows, args.columns) if args.benchmark else _selftest()
+    if args.benchmark:
+        _benchmark(args.rows,args.columns)
+    elif args.positive_control:
+        _positive_control()
+    else:
+        _selftest()

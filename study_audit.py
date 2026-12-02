@@ -187,8 +187,9 @@ def _comparison(symbol, t, fid, kind, expected, actual):
         a = np.float32(actual)
         e = np.float32(expected)
         spacing = max(abs(float(np.spacing(a))), abs(float(np.spacing(e))))
-        passed = abs(float(a) - float(e)) <= 2 * spacing
-        reason = "within two float32 ULP" if passed else "numeric mismatch"
+        same_kernel=kind in {"pit","pit_raw","pit_missing"}
+        passed = bool(a==e) if same_kernel else abs(float(a)-float(e))<=2*spacing
+        reason = ("identical stored float32" if same_kernel else "within two float32 ULP") if passed else "numeric mismatch"
     return dict(symbol=symbol, timestamp=t, feature_id=fid, check=kind, passed=passed,
                 reason=reason, expected=expected, actual=actual)
 
