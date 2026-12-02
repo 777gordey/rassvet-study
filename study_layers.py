@@ -21,7 +21,7 @@ import pandas as pd
 import pyarrow.parquet as pq
 import requests
 
-from sealed_data import SEAL, guard
+from sealed_data import SEAL, guard, COUNTS
 
 
 _NAME=re.compile(
@@ -136,21 +136,27 @@ def _batches(asset,lower=None,upper=None):
             if not stats or not stats.has_min_max:
                 raise ValueError("DATA rowgroup has no timestamp range")
             latest=guard(int(stats.max))
-            earliest=pd.to_datetime(int(stats.min),unit="ms",utc=True)
-            if earliest<asset.first or latest>asset.end:
-                raise ValueError("DATA rowgroup outside verified file period")
+            earliest=guard(int(stats.min))
+            # Daily metrics may repeat the adjacent midnight. Both footer
+            # bounds must pass the global seal before any rows are read.
+            if latest<asset.first or earliest>asset.end:
+                COUNTS["boundary_rows_dropped"]+=file.metadata.row_group(group).num_rows
+                continue
             if (lower is not None and latest<lower) or (upper is not None and earliest>upper):
                 continue
             guard(latest)
             block=file.read_row_group(group).to_pandas()
             if block.empty:
                 continue
-            ts=pd.to_datetime(block.pop("ts"),unit="ms",utc=True)
+            raw_ts=block.pop("ts")
+            ts=pd.to_datetime(np.where(raw_ts>10**14,raw_ts//1000,raw_ts),unit="ms",utc=True)
             guard(ts.max())
             if ts.min()<earliest or ts.max()>latest or not ts.is_monotonic_increasing or ts.duplicated().any():
                 raise ValueError("DATA rowgroup timestamp mismatch")
             block.index=pd.DatetimeIndex(ts,name="timestamp")
-            yield block
+            keep=(block.index>=asset.first)&(block.index<=asset.end)
+            COUNTS["boundary_rows_dropped"]+=int((~keep).sum())
+            if keep.any(): yield block.loc[keep]
 
 
 def _column_subset(frame,mapping):
@@ -226,7 +232,10 @@ def enrich_minutes(marker_dict,symbol,year,minute_base):
             continue
         native=pd.concat(parts).sort_index()
         if native.index.has_duplicates:
-            raise ValueError(f"Duplicate observations in {layer}")
+            duplicated=native[native.index.duplicated(keep=False)]
+            conflicting=duplicated.groupby(level=0).nunique(dropna=False).max(axis=1).gt(1)
+            native=native[~native.index.duplicated(keep="first")]
+            native.loc[conflicting[conflicting].index]=np.nan
         if layer=="L1":
             # Half-open freshness: a missing next 5-minute print becomes
             # unavailable at its scheduled time.

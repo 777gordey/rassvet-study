@@ -55,7 +55,9 @@ def read_member(row,columns=None):
         for attempt in range(5):
             try:
                 guard(period)
-                with requests.get(row.asset_url,headers={"Range":f"bytes={a}-{b}"},stream=True,timeout=(15,120)) as resp:
+                # Retry a stale redirect with a fresh public release URL cache key.
+                refresh={"retry":time.time_ns()} if attempt>=2 else None
+                with requests.get(row.asset_url,params=refresh,headers={"Range":f"bytes={a}-{b}"},stream=True,timeout=(15,120)) as resp:
                     resp.raise_for_status()
                     if resp.status_code!=206 or not resp.headers.get("Content-Range","").startswith(f"bytes {a}-{b}/"):
                         raise ValueError("server did not honor requested member range")
