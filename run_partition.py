@@ -13,7 +13,7 @@ def main():
         job=json.load(f)[key]
     mode=job["mode"]
     from datetime import datetime,timezone
-    deadline=datetime(2026,12,2,20,55 if mode=="reduce" else 30,tzinfo=timezone.utc)
+    deadline=datetime(2026,12,2,20,55 if mode in ("reduce","transfer","attach") else 30,tzinfo=timezone.utc)
     remaining=int((deadline-datetime.now(timezone.utc)).total_seconds())
     if remaining<=0: raise SystemExit("study's registered UTC cutoff has passed")
     signal.alarm(remaining)
@@ -27,6 +27,27 @@ def main():
         from pit_followup import run_followup
         outputs=run_followup(job,Path("scratch/proofs"))
         put("events-"+job["version"]+"-"+job["symbol"],list(outputs))
+    elif mode=="transfer":
+        from transfer_study import run_transfer
+        out=Path("scratch/transfer");out.mkdir(parents=True,exist_ok=True)
+        def claim(j):
+            d=dict(symbol=j["symbol"],freeze_id=j["freeze_id"],opened=True)
+            path=out/(j["symbol"]+".opened.json");path.write_text(json.dumps(d))
+            subprocess.run(["gh","release","upload","study-transfer-claims",str(path)],check=True)
+            return d
+        outputs=run_transfer(job,out,claim)
+        put("study-transfer-evidence",list(outputs))
+    elif mode=="attach":
+        from transfer_study import attach_transfer
+        root=Path("training");root.mkdir(exist_ok=True)
+        for n in ("FEATURE_REGISTRY.csv","REVERSAL_ATLAS_TOP.csv","REVERSAL_ATLAS_FULL.parquet"):
+            subprocess.run(["gh","release","download",job["frozen_tag"],"--pattern",n,"--dir",str(root)],check=True)
+        dest=Path("attached")
+        ans=attach_transfer(root,job["transfer_plan"],job["descriptors"],dest)
+        for p in dest.glob("*"):
+            if p.is_file(): put("atlas-transfer",[p])
+        receipt=dest/"attachment_complete.json";receipt.write_text(json.dumps(ans,default=str))
+        put("atlas-transfer",[receipt])
     elif mode=="reduce":
         path=Path("reduction_plan.json")
         path.write_text(json.dumps(job))
@@ -36,6 +57,9 @@ def main():
             from pit_followup import plan_followup
             follow=plan_followup(root,job,attempt=job.get("proof_attempt",0))
             (root/"PIT_FOLLOWUP_JOBS.json").write_text(json.dumps(follow))
+        from transfer_study import plan_transfer
+        planned=plan_transfer(root,dict(job,training_frozen=job.get("night_complete",False)),job.get("transfer_sources",[]))
+        (root/"TRANSFER_PLAN.json").write_text(json.dumps(planned))
         for file in sorted(root.glob("*")):
             if file.is_file() and file.suffix in (".csv",".parquet",".md",".json"):
                 put(job["tag"],[file])
