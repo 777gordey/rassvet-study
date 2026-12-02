@@ -17,9 +17,16 @@ def main():
     remaining=int((deadline-datetime.now(timezone.utc)).total_seconds())
     if remaining<=0: raise SystemExit("study's registered UTC cutoff has passed")
     signal.alarm(remaining)
-    if mode=="matrix":
-        from matrix import publish
-        publish(job)
+    if mode=="stage":
+        from study_stage import prepare
+        prepare(job)
+    elif mode=="matrix":
+        if job.get("stage_slot"):
+            from study_stage import promote_or_publish
+            promote_or_publish(job)
+        else:
+            from matrix import publish
+            publish(job)
     elif mode in ("cost","h3"):
         if mode=="cost":
             from study_costs import run_from_plan

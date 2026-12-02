@@ -112,17 +112,20 @@ def split_save(f,folder,stem):
     return split_save(f.iloc[:mid],folder,stem+"_a")+split_save(f.iloc[mid:],folder,stem+"_b")
 
 
-def publish(plan):
+def publish(plan,*,prepared=None,publication=None):
     from study_layers import peer_context,enrich_minutes,load_layers,LAYER_GAPS
     sy,y,version=plan["symbol"],int(plan["year"]),plan["version"]
     role=plan["role"]; transfer=role=="transfer"
     tag=f"events-{version}-{sy}"
+    writer=put if publication is None else publication.put
+    prefix="" if publication is None else publication.prefix
+    if publication is not None:tag=publication.tag
     out=CACHE/"out"; out.mkdir(parents=True,exist_ok=True)
-    base=inputs(plan)
+    base=inputs(plan) if prepared is None else prepared[0]
     markers=plan.get("markers",{})
     start=pd.Timestamp(f"{y}-01-01",tz="UTC"); end=min(start+pd.DateOffset(years=1),SEAL)
     peers=plan.get("peers",[])
-    context=peer_context(sy,y,peers,minute_reader)
+    context=peer_context(sy,y,peers,minute_reader) if prepared is None else prepared[1]
     if not plan.get("ranks_complete"):
         context={k:v for k,v in context.items() if not k.startswith("rank_") and k!="market_up_share"}
     manifest=[]
@@ -142,7 +145,7 @@ def publish(plan):
         # A previous execution may already have published part of a full v2
         # matrix. Overlay bundles have their own deterministic immutable names.
         family="matrix_overlay_"+source_pin[:12] if version=="v2" and source_pin else "matrix"
-        path=out/f"{family}_{sy}_{version}_{y}_{bundle_number:03}.tar"
+        path=out/f"{prefix}{family}_{sy}_{version}_{y}_{bundle_number:03}.tar"
         with tarfile.open(path,"w") as tar:
             for member,row in bundle_files:
                 info=tarfile.TarInfo(member.name)
@@ -150,7 +153,7 @@ def publish(plan):
                 row.update(byte_offset=tar.offset+512,byte_length=info.size)
                 with member.open("rb") as f: tar.addfile(info,f)
         with path.open("rb") as f: digest=hashlib.file_digest(f,"sha256").hexdigest()
-        put(tag,[path])
+        writer(tag,[path])
         for member,row in bundle_files:
             row.update(asset_url=URL+tag+"/"+path.name,asset_sha256=digest,member=member.name)
             manifest.append(row)
@@ -240,7 +243,7 @@ def publish(plan):
         interval(base,"1m",USE_FRAMES)
     else:
         raw_base=base
-        base=enrich_minutes(markers,sy,y,raw_base)
+        base=enrich_minutes(markers,sy,y,raw_base) if prepared is None else prepared[2]
         native_names=[k for k in ("open_interest","long_short_ratio","premium_index","book_imbalance","delta",
             "large_buy_quote","large_sell_quote","funding_rate","funding_missing","l1_missing","l2_missing","l3_missing",
             "l4_missing","layer_missing") if k in base]
@@ -293,7 +296,7 @@ def publish(plan):
     guard_receipt=out/f"guards_{sy}_{version}_{y}.json"
     guard_receipt.write_text(json.dumps({"symbol":sy,"version":version,"year":y,"optional_layer_gaps":LAYER_GAPS,
         "minute_overlay":{"source_manifest_sha256":source_pin,"timeframes":overlay_coverage},**COUNTS}))
-    put(tag,[guard_receipt,path])
+    writer(tag,[guard_receipt,path])
     print(json.dumps({"guard":COUNTS,"frames":sorted(matched),"files":len(manifest)}))
 
 
