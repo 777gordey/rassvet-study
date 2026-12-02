@@ -390,7 +390,8 @@ def _contracts(source_commit,execution_commit,has_native):
     # This reviewed intermediate revision masks conflicting native duplicates;
     # the subsequent revision also skips optional assets that fail validation.
     intermediate=ast.parse(_code_at("6e9a900dc782ede3fba880f0db941ee64c9257a4","study_layers.py"))
-    allowed={_ast_hash([_fn(t,"enrich_minutes")]) for t in (initial,intermediate,cur)}
+    optional_skip=ast.parse(_code_at("4deba768749306df018f900eb745fedc7c3dc97c","study_layers.py"))
+    allowed={_ast_hash([_fn(t,"enrich_minutes")]) for t in (initial,intermediate,optional_skip,cur)}
     if (_ast_hash([_fn(old,"enrich_minutes")]) not in allowed or
         _ast_hash([_fn(old,"_normalize")])!=_ast_hash([_fn(cur,"_normalize")])):
         raise FullRecomputeRequired("Original native DATA merge/mapping contract differs")

@@ -20,6 +20,18 @@ def main():
     if mode=="matrix":
         from matrix import publish
         publish(job)
+    elif mode in ("cost","h3"):
+        if mode=="cost":
+            from study_costs import run_from_plan
+        else:
+            from study_h3 import run_from_plan
+        out=Path("scratch/diagnostics");out.mkdir(parents=True,exist_ok=True)
+        result=run_from_plan(job,out)
+        for path in sorted(out.iterdir()):
+            if path.is_file() and path.suffix in (".csv",".parquet"):put(job["tag"],[path])
+        receipt=out/"diagnostic_complete.json"
+        receipt.write_text(json.dumps({"mode":mode,"inputs":job["inputs"],"metrics":result},default=str))
+        put(job["tag"],[receipt])
     elif mode=="score":
         from score_job import score
         score(job)
