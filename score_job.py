@@ -20,6 +20,8 @@ from study_audit import audit_features
 from study_features import feature_metadata,closed_bars,feature_frame
 from study_events import ZIGZAG
 
+VERIFIED=set()
+
 
 def manifest(sy,version,year,required=True):
     name=f"manifest_{sy}_{version}_{year}.csv"
@@ -35,10 +37,19 @@ def manifest(sy,version,year,required=True):
 def read_member(row,columns=None):
     if not str(row.asset_url).startswith(URL+"events-") or int(row.year)>2025:
         raise ValueError("unapproved asset")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.parquet",str(row.member)) or ".." in row.member:
+        raise ValueError("invalid Parquet member name")
+    if int(row.byte_offset)<0 or not 0<int(row.byte_length)<=1_900_000_000 or int(row.byte_offset)+int(row.byte_length)>1_900_000_000:
+        raise ValueError("invalid member extent")
     period=bound(int(row.year))
     guard(period)
     path=CACHE/"members"/row.member
     path.parent.mkdir(parents=True,exist_ok=True)
+    if path.exists() and (path,row.sha256) not in VERIFIED:
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream,"sha256").hexdigest()!=row.sha256:
+                raise ValueError("cached member has a different digest")
+        VERIFIED.add((path,row.sha256))
     if not path.exists():
         a=int(row.byte_offset); b=a+int(row.byte_length)-1
         for attempt in range(5):
@@ -53,6 +64,7 @@ def read_member(row,columns=None):
                         for chunk in resp.iter_content(2**20): stream.write(chunk); h.update(chunk)
                     if h.hexdigest()!=row.sha256: raise IOError("member digest differs")
                     path.with_suffix(".part").replace(path)
+                    VERIFIED.add((path,row.sha256))
                 break
             except (OSError,ValueError,requests.RequestException):
                 if attempt==4: raise

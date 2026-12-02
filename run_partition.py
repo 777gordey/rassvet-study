@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,11 @@ def main():
     with (Path("/tmp")/os.environ["PLAN_ASSET"]).open() as f:
         job=json.load(f)[key]
     mode=job["mode"]
+    from datetime import datetime,timezone
+    deadline=datetime(2026,12,2,20,55 if mode=="reduce" else 30,tzinfo=timezone.utc)
+    remaining=int((deadline-datetime.now(timezone.utc)).total_seconds())
+    if remaining<=0: raise SystemExit("study's registered UTC cutoff has passed")
+    signal.alarm(remaining)
     if mode=="matrix":
         from matrix import publish
         publish(job)

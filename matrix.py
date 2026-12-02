@@ -14,7 +14,8 @@ import pandas as pd
 import requests
 from ingest import put
 from sealed_data import SEAL, guard, COUNTS, available, archive
-from study_features import FRAMES, closed_bars, feature_frame, _groups
+from study_features import FRAMES, closed_bars, _groups
+from study_fast import feature_frame
 from study_events import ZIGZAG, swing_events, cusum_events, barrier_labels, label_events
 
 CACHE=Path("scratch")
