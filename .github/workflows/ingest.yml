@@ -1,0 +1,33 @@
+name: Study sealed minute inputs
+on:
+  workflow_dispatch:
+    inputs:
+      symbols:
+        required: true
+        type: string
+      funding_tag:
+        type: string
+        default: inputs-night
+permissions:
+  contents: write
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        symbol: ${{ fromJSON(inputs.symbols) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OPENBLAS_NUM_THREADS: 1
+      FUNDING_TAG: ${{ inputs.funding_tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install pandas numpy pyarrow requests
+      - name: Verify and normalize historical archives
+        env:
+          SYMBOL: ${{ matrix.symbol }}
+        run: python ingest.py "$SYMBOL"
+
