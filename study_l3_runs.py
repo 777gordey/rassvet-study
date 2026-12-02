@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from sealed_data import SEAL, guard
+from sealed_data import COUNTS, SEAL, guard
 from study_features import REQUIRED, closed_bars
 
 
@@ -57,6 +57,20 @@ def _read(p):
     return json.loads(p.read_text(encoding="utf-8"))
 
 
+def _file_id(path,end):
+    guard(end)
+    with path.open("rb") as f:digest=hashlib.file_digest(f,"sha256").hexdigest()
+    return {"file":str(path),"sha256":digest,"bytes":path.stat().st_size}
+
+
+def _verified_table(item,end):
+    path=Path(item["file"])
+    if _file_id(path,end)!={k:item[k] for k in ("file","sha256","bytes")}:
+        raise ValueError("Verified native scratch bytes changed")
+    guard(end)
+    return pd.read_parquet(path)
+
+
 def _schema(frame):
     return tuple((str(c),str(d)) for c,d in frame.dtypes.items())
 
@@ -73,8 +87,7 @@ def _stream_frames(files,count,tf,same_schema):
     left=count;parts=[];thin=[];raw_parts=[];carry=None
     for item in files:
         if not left:break
-        guard(_last(item["last"])-pd.Timedelta(milliseconds=1))
-        day=pd.read_parquet(item["file"]).iloc[:left]
+        day=_verified_table(item,_last(item["last"])-pd.Timedelta(milliseconds=1)).iloc[:left]
         if day.empty:continue
         left-=len(day)
         if tf=="1s" or not same_schema:
@@ -198,8 +211,7 @@ def _worker(specpath):
         resources=_memory_envelope()
         ctx={}
         for key,item in spec["context"].items():
-            guard(matrix.bound(spec["plan"]["year"]))
-            obj=pd.read_parquet(item["file"])
+            obj=_verified_table(item,matrix.bound(spec["plan"]["year"]))
             ctx[key]=obj.iloc[:,0].rename(item["name"]) if item["series"] else obj
         tf=spec["tf"]
         raw,bars=_stream_frames(spec["files"],spec["rows"],tf,spec["same_schema"])
@@ -232,12 +244,15 @@ def _worker(specpath):
         empty=raw.iloc[:0]
         matrix.publish(spec["plan"],prepared=(empty,ctx,empty),l3_worker=execute)
         _wire(status,{"status":"ok","outputs":cells,"matched":sorted(matched),"resources":profile(),
-                      "funding_labels":funding_diag})
+                      "funding_labels":funding_diag,"guard":dict(COUNTS)})
     except (MemoryError,ResourceLimit) as ex:
-        _wire(status,{"status":"limit","reason":type(ex).__name__+": "+str(ex)[:240],"resources":profile()})
+        _wire(status,{"status":"limit","reason":type(ex).__name__+": "+str(ex)[:240],"resources":profile(),"guard":dict(COUNTS)})
     except OSError as ex:
-        if ex.errno not in (errno.ENOMEM,errno.ENOSPC,errno.EFBIG):raise
-        _wire(status,{"status":"limit","reason":str(ex)[:240],"resources":profile()})
+        kind="limit" if ex.errno in (errno.ENOMEM,errno.ENOSPC,errno.EFBIG) else "failed"
+        _wire(status,{"status":kind,"reason":str(ex)[:240],"resources":profile(),"guard":dict(COUNTS)})
+    except Exception as ex:
+        _wire(status,{"status":"failed","reason":type(ex).__name__+": "+str(ex)[:240],
+                      "resources":profile(),"guard":dict(COUNTS)})
 
 
 def _launch(spec,folder):
@@ -265,7 +280,7 @@ def _context_files(ctx,folder,end):
         frame=obj.to_frame() if series else obj
         _free(folder,int(frame.memory_usage(index=True,deep=False).sum()))
         frame.to_parquet(file,index=True,compression="zstd")
-        result[key]={"file":str(file),"series":series,"name":obj.name if series else None}
+        result[key]=dict(_file_id(file,end),series=series,name=obj.name if series else None)
     return result
 
 
@@ -291,6 +306,9 @@ def _run_templates(files,total,stored,schema_ok,first,last,number,plan,context,t
                       context=context,same_schema=schema_ok,partial=partial,part=part)
             with tempfile.TemporaryDirectory(prefix="trial-",dir=temp) as work:
                 w=Path(work);out=launcher(spec,w)
+                for k,v in out.get("guard",{}).items():
+                    if k in COUNTS:COUNTS[k]+=int(v)
+                if COUNTS["guard_blocked"]:raise ValueError("Isolated native worker blocked an unsealed input")
                 attempted.append({k:v for k,v in out.items() if k not in ("outputs","matched")}|{"rows":count})
                 if out["status"]=="ok":
                     try:
@@ -345,7 +363,6 @@ def seconds_coverage(blocks,plan,context,emit,*,launcher=_launch):
             try:day=_next_verified(iterator)
             except StopIteration:break
             except Exception as exc:
-                from sealed_data import COUNTS
                 if COUNTS["guard_blocked"]:raise
                 input_error=f"verified-source read stopped: {type(exc).__name__}: {exc}"[:360]
                 source_failed=not isinstance(exc,NativeDeadline)
@@ -374,7 +391,7 @@ def seconds_coverage(blocks,plan,context,emit,*,launcher=_launch):
             try:
                 _free(temp,int(day.memory_usage(index=True,deep=False).sum()))
                 day.to_parquet(file,index=True,compression="zstd")
-                files.append({"file":str(file),"last":str(last)})
+                files.append(dict(_file_id(file,last-pd.Timedelta(milliseconds=1)),last=str(last)))
                 stored+=len(day)
             except (ResourceLimit,OSError) as exc:
                 if isinstance(exc,OSError) and exc.errno not in (errno.ENOSPC,errno.EFBIG):raise
@@ -568,10 +585,13 @@ def _funding_smoke():
     n=21_809
     idx=pd.date_range("2020-02-28T22:00:01Z",periods=n,freq="s",name="timestamp")
     t=np.arange(n);cl=100+1.6*np.sin(t*.004)+.64*np.sin(t*.02)
+    payment=t%30==0
+    entry=np.flatnonzero(payment & (t>0))
+    cl[entry]=cl[entry-1]
     op=np.r_[cl[0],cl[:-1]]
-    payment=t%23==14
-    frame=pd.DataFrame({"open":op,"high":np.maximum(cl,op)+.001,"low":np.minimum(cl,op)-.001,
-        "close":cl,"volume":2.+t%7,"funding_settlement":np.where(payment,np.where(t%2,.0002,-.00015),0.),
+    spread=np.where(payment,0.,.001)
+    frame=pd.DataFrame({"open":op,"high":np.maximum(cl,op)+spread,"low":np.minimum(cl,op)-spread,
+        "close":cl,"volume":2.+t%7,"funding_settlement":np.where(payment,np.where((t//30)%2,.0002,-.00015),0.),
         "second_funding_missing":((t>=1200)&(t<2200)).astype("uint8"),
         "second_funding_count":payment.astype("int32"),"second_funding_nonzero":payment.astype("uint8")},index=idx)
     plan=dict(symbol="SYNTHUSDT",year=2020,years=[2020],version="v2",role="training",markers={"L3":{"status":"OK"}},
@@ -580,7 +600,7 @@ def _funding_smoke():
         root=Path(work);inputs=[]
         for i,chunk in enumerate((frame.iloc[:817],frame.iloc[817:])):
             path=root/f"raw_{i}.parquet";matrix.save(chunk,path)
-            inputs.append({"file":str(path),"last":str(chunk.index[-1])})
+            inputs.append(dict(_file_id(path,chunk.index[-1]),last=str(chunk.index[-1])))
         spec=dict(files=inputs,rows=n,last=str(idx[-1]),tf="30s",plan=plan,context={},
                   same_schema=True,partial=False,part="_funding_test")
         out=_launch(spec,root)
@@ -600,8 +620,34 @@ def _funding_smoke():
             "event_rows":len(events),"nonzero_signed_carry_cells":nonzero,"worker_funding":out["funding_labels"]}),flush=True)
 
 
+def _guard_smoke():
+    # The deliberately invalid timestamp is control metadata only. There is
+    # no market file for this test and the worker must return before any read.
+    with tempfile.TemporaryDirectory() as work:
+        root=Path(work)
+        refused=_launch({"last":str(SEAL+pd.Timedelta(milliseconds=2))},root)
+        assert refused["status"]=="failed" and refused["guard"]["guard_blocked"]==1,refused
+        previous=dict(COUNTS)
+        stamp=pd.Timestamp("2020-01-01",tz="UTC")
+        try:
+            _run_templates([],1,1,True,stamp,stamp,0,{"year":2020},{},root,lambda *a:None,
+                           lambda spec,folder:refused,{"count":0})
+        except ValueError:
+            assert COUNTS["guard_blocked"]==previous["guard_blocked"]+1
+        else:raise AssertionError("child seal rejection did not abort publication")
+        finally:COUNTS.update(previous)
+        p=root/"synthetic.parquet";p.write_bytes(b"synthetic A")
+        original=_file_id(p,stamp);p.write_bytes(b"synthetic B")
+        try:_verified_table(original,stamp)
+        except ValueError as ex:assert "scratch bytes changed" in str(ex)
+        else:raise AssertionError("changed spool reached the parquet reader")
+    print(json.dumps({"synthetic":True,"child_guard_blocked":1,"parent_abort":True,
+                      "mutated_scratch_rejected_before_decode":True,"actual_postseal_reads":0}))
+
+
 if __name__=="__main__":
     if sys.argv[1:2]==["--worker"]:_worker(Path(sys.argv[2]))
     elif sys.argv[1:]==["--smoke"]:_smoke()
     elif sys.argv[1:]==["--minute-smoke"]:_minute_smoke()
     elif sys.argv[1:]==["--funding-smoke"]:_funding_smoke()
+    elif sys.argv[1:]==["--guard-smoke"]:_guard_smoke()
