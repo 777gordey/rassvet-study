@@ -311,6 +311,18 @@ def publish(plan,*,prepared=None,publication=None,l3_worker=None):
             except Exception as exc:
                 if COUNTS["guard_blocked"]:raise
                 seconds=empty_coverage("FAILED",f"{type(exc).__name__}: {exc}"[:360])
+                seconds["source_failed"]=True
+            if seconds.get("source_failed"):
+                # Minute members were flushed before native input opened. A
+                # bad signed source invalidates this seconds edition, including
+                # earlier trial bundles; the canonical index must omit them.
+                for member,_row in bundle_files:member.unlink(missing_ok=True)
+                bundle_files.clear();bundle_bytes=0
+                clocks={"1s","5s","15s","30s"}
+                manifest[:]=[r for r in manifest if r["timeframe"] not in clocks]
+                matched.difference_update(clocks)
+                for clock in seconds["clocks"].values():
+                    clock.update(status="FAILED",published_seconds=0,reason=seconds["reason"])
             seconds["native_funding"]=(ledger.receipt() if ledger is not None else
                 {"status":"FEATURES_ONLY" if transfer else "NO_NATIVE_TAPE_READ"})
     # A new listing may have zero fully observable events; disclose its coverage.

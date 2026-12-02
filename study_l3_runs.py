@@ -35,6 +35,10 @@ class PublicationError(Exception):
     """Canonical publication must abort if reception of a selected subpart fails."""
 
 
+class NativeDeadline(RuntimeError):
+    pass
+
+
 def _last(value):
     return pd.Timestamp(value)
 
@@ -140,13 +144,13 @@ def _worker_seconds():
 def _next_verified(iterator):
     remaining=_worker_seconds()
     if remaining is None:return next(iterator)
-    if remaining<=0:raise RuntimeError("registered partition closing before remaining native data could be checked")
+    if remaining<=0:raise NativeDeadline("registered partition closing before remaining native data could be checked")
     # One DATA download can retry beyond the cutoff. Interrupt only optional
     # source I/O, then restore the coordinator's original absolute deadline.
     deadline=time.monotonic()+signal.getitimer(signal.ITIMER_REAL)[0]
     original=signal.getsignal(signal.SIGALRM)
     def close(_signum,_frame):
-        raise RuntimeError("native source read reached the registered publication reserve")
+        raise NativeDeadline("native source read reached the registered publication reserve")
     signal.signal(signal.SIGALRM,close)
     signal.setitimer(signal.ITIMER_REAL,remaining)
     try:return next(iterator)
@@ -323,7 +327,7 @@ def seconds_coverage(blocks,plan,context,emit,*,launcher=_launch):
     """Consume only verified native days. No worker uploads directly."""
     import matrix
     summary=empty_coverage("NO_VERIFIED_L3","no verified native L3 seconds")
-    budget={"count":0};input_error=None;days=set()
+    budget={"count":0};input_error=None;source_failed=False;days=set()
     with tempfile.TemporaryDirectory(prefix="l3-study-") as root:
         temp=Path(root);ctx=None;files=[];total=stored=0
         schema=None;same_schema=True;first=last=None;spool_error=None
@@ -344,18 +348,19 @@ def seconds_coverage(blocks,plan,context,emit,*,launcher=_launch):
                 from sealed_data import COUNTS
                 if COUNTS["guard_blocked"]:raise
                 input_error=f"verified-source read stopped: {type(exc).__name__}: {exc}"[:360]
+                source_failed=not isinstance(exc,NativeDeadline)
                 break
             if day.empty:continue
             if (str(day.index.tz)!="UTC" or day.index[0]!=day.index[0].floor("s") or
                 not day.index.is_monotonic_increasing or day.index.has_duplicates or
                 (day.index.to_series().diff().iloc[1:]!=SECOND).any()):
-                input_error="Malformed verified seconds block";break
+                input_error="Malformed verified seconds block";source_failed=True;break
             guard(day.index[-1]-pd.Timedelta(milliseconds=1))
             first_day=(day.index[0]-pd.Timedelta(nanoseconds=1)).normalize()
             last_day=(day.index[-1]-pd.Timedelta(nanoseconds=1)).normalize()
             days.update(str(d.date()) for d in pd.date_range(first_day,last_day,freq="D"))
             if last is not None and day.index[0]<=last:
-                input_error="Overlapping verified native seconds";break
+                input_error="Overlapping verified native seconds";source_failed=True;break
             if last is not None and day.index[0]!=last+SECOND:
                 finish();files=[];total=stored=0;schema=None;same_schema=True;first=None;spool_error=None
             if ctx is None:ctx=_context_files(context,temp,matrix.bound(plan["year"]))
@@ -398,7 +403,7 @@ def seconds_coverage(blocks,plan,context,emit,*,launcher=_launch):
     if input_error:
         if not runs:summary=empty_coverage("FAILED",input_error)
         else:summary.update(status="FAILED",reason=input_error)
-        summary["source_failed"]=True
+        summary["source_failed"]=source_failed
     summary["resource_limit_failures"]=budget["count"]
     summary["verified_utc_day_count"]=len(days)
     return summary
@@ -523,7 +528,7 @@ def _minute_smoke():
     plan=dict(symbol=sy,year=year,years=[year],version="v2",role="training",markers={"L3":{"status":"OK"}},
               ranks_complete=False,feature_commit="a"*40,peers=[])
     observed={}
-    for mode in ("PARTIAL_RESOURCE_LIMIT","FAILED"):
+    for mode in ("PARTIAL_RESOURCE_LIMIT","FAILED","SOURCE_INTEGRITY"):
         writes=[]
         with tempfile.TemporaryDirectory() as work,ExitStack() as stack:
             folder=Path(work)
@@ -535,20 +540,23 @@ def _minute_smoke():
             stack.enter_context(patch.object(study_layers,"load_layers",return_value=iter(())))
             def probe(blocks,p,ctx,emit):
                 assert any(f.endswith(".tar") for f in writes),"minutes were not flushed before native seconds"
-                if mode=="PARTIAL_RESOURCE_LIMIT":
+                if mode in ("PARTIAL_RESOURCE_LIMIT","SOURCE_INTEGRITY"):
                     f=pd.DataFrame({"timestamp":raw.index[:1]})
                     path=folder/"synthetic.parquet";matrix.save(f,path)
                     emit(path,{"tf":"1s","kind":"events","part":"_fixture","rows":1})
-                return {"status":mode,"clocks":{"1s":{"status":mode}},"reason":"synthetic"}
+                state="FAILED" if mode=="SOURCE_INTEGRITY" else mode
+                return {"status":state,"clocks":{"1s":{"status":state}},"reason":"synthetic",
+                        "source_failed":mode=="SOURCE_INTEGRITY"}
             stack.enter_context(patch.object(l3,"seconds_coverage",side_effect=probe))
             matrix.publish(plan)
             manifest=f"manifest_{sy}_v2_{year}.csv";receipt=f"guards_{sy}_v2_{year}.json"
             assert writes[-2:]==[receipt,manifest]
             f=pd.read_csv(folder/"out"/manifest);g=_read(folder/"out"/receipt)
-            assert g["seconds_coverage"]["status"]==mode
+            assert g["seconds_coverage"]["status"]==("FAILED" if mode=="SOURCE_INTEGRITY" else mode)
             minute=f[f.timeframe=="1m"]
             assert {"features","events","labels"}<=set(minute.kind)
             if mode=="PARTIAL_RESOURCE_LIMIT":assert list(f.loc[f.timeframe=="1s","seconds_coverage_status"])==[mode]
+            if mode=="SOURCE_INTEGRITY":assert not (f.timeframe=="1s").any()
             observed[mode]=int(minute.loc[minute.kind=="events","rows"].sum())
     print(json.dumps({"synthetic":True,"no_v1_source":True,"verified_minute_events":observed,"canonical_manifest_last":True}))
 
@@ -561,7 +569,7 @@ def _funding_smoke():
     idx=pd.date_range("2020-02-28T22:00:01Z",periods=n,freq="s",name="timestamp")
     t=np.arange(n);cl=100+1.6*np.sin(t*.004)+.64*np.sin(t*.02)
     op=np.r_[cl[0],cl[:-1]]
-    payment=t%253==144
+    payment=t%23==14
     frame=pd.DataFrame({"open":op,"high":np.maximum(cl,op)+.001,"low":np.minimum(cl,op)-.001,
         "close":cl,"volume":2.+t%7,"funding_settlement":np.where(payment,np.where(t%2,.0002,-.00015),0.),
         "second_funding_missing":((t>=1200)&(t<2200)).astype("uint8"),
@@ -585,8 +593,11 @@ def _funding_smoke():
         np.testing.assert_array_equal(events.second_funding_primary_missing,expected)
         assert len(labels) and len(events) and int(labels.second_funding_4h_missing.sum())>0
         assert not events.net_bp.isna().any()
+        carry=labels.filter(like="_funding_bp")
+        nonzero=int((carry.fillna(0)!=0).sum().sum())
+        assert nonzero>0
         print(json.dumps({"synthetic":True,"signed_label_rows":len(labels),"label_cells":labels.size,
-            "event_rows":len(events),"worker_funding":out["funding_labels"]}),flush=True)
+            "event_rows":len(events),"nonzero_signed_carry_cells":nonzero,"worker_funding":out["funding_labels"]}),flush=True)
 
 
 if __name__=="__main__":
