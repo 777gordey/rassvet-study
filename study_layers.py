@@ -22,6 +22,7 @@ import pyarrow.parquet as pq
 import requests
 
 from sealed_data import SEAL, guard, COUNTS
+LAYER_GAPS=[]
 
 
 _NAME=re.compile(
@@ -219,13 +220,21 @@ def enrich_minutes(marker_dict,symbol,year,minute_base):
         for asset in _assets(marker_dict,symbol,layer,year,freq):
             if asset.end+pd.Timedelta(milliseconds=1)<first-tolerance or asset.first>last:
                 continue
-            for block in _batches(asset,first-tolerance,last):
-                data=_normalize(block,layer)
-                if layer=="L3":
-                    data.index+=pd.Timedelta(minutes=1)
-                    # Preserve official minute OHLCV, use only new trade data.
-                    data=data.drop(columns=[c for c in data if c in out],errors="ignore")
-                parts.append(data)
+            verified=[]
+            try:
+                for block in _batches(asset,first-tolerance,last):
+                    data=_normalize(block,layer)
+                    if layer=="L3":
+                        data.index+=pd.Timedelta(minutes=1)
+                        data=data.drop(columns=[c for c in data if c in out],errors="ignore")
+                    verified.append(data)
+            except (ValueError,OSError,requests.RequestException) as exc:
+                # Invalid optional data never enters the feature grid. Preserve
+                # the source digest and gap; minute-price events remain usable.
+                LAYER_GAPS.append({"symbol":symbol,"year":year,"layer":layer,
+                                   "asset":asset.url,"sha256":asset.digest,"reason":str(exc)[:240]})
+                continue
+            parts.extend(verified)
         flag=f"{layer.lower()}_missing"
         if not parts:
             out[flag]=np.uint8(1)

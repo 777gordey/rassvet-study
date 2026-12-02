@@ -113,7 +113,7 @@ def split_save(f,folder,stem):
 
 
 def publish(plan):
-    from study_layers import peer_context,enrich_minutes,load_layers
+    from study_layers import peer_context,enrich_minutes,load_layers,LAYER_GAPS
     sy,y,version=plan["symbol"],int(plan["year"]),plan["version"]
     role=plan["role"]; transfer=role=="transfer"
     tag=f"events-{version}-{sy}"
@@ -256,7 +256,9 @@ def publish(plan):
     path=out/f"manifest_{sy}_{version}_{y}.csv"
     cols=["symbol","role","year","version","timeframe","kind","rows","sha256","asset_url","member","asset_sha256","byte_offset","byte_length","feature_commit","execution_commit"]
     pd.DataFrame(manifest,columns=cols).to_csv(path,index=False)
-    put(tag,[path])
+    guard_receipt=out/f"guards_{sy}_{version}_{y}.json"
+    guard_receipt.write_text(json.dumps({"symbol":sy,"version":version,"year":y,"optional_layer_gaps":LAYER_GAPS,**COUNTS}))
+    put(tag,[guard_receipt,path])
     print(json.dumps({"guard":COUNTS,"frames":sorted(matched),"files":len(manifest)}))
 
 
