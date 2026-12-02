@@ -127,6 +127,11 @@ def publish(plan):
         context={k:v for k,v in context.items() if not k.startswith("rank_") and k!="market_up_share"}
     manifest=[]
     matched=set()
+    overlay_frames=set()
+    overlay_changed={}
+    overlay_coverage={}
+    source=plan.get("v1_source",{})
+    source_pin=source.get("manifest_sha256","") if isinstance(source,dict) else ""
 
     bundle_files=[]
     bundle_bytes=0
@@ -134,7 +139,10 @@ def publish(plan):
     def flush():
         nonlocal bundle_bytes,bundle_number
         if not bundle_files: return
-        path=out/f"matrix_{sy}_{version}_{y}_{bundle_number:03}.tar"
+        # A previous execution may already have published part of a full v2
+        # matrix. Overlay bundles have their own deterministic immutable names.
+        family="matrix_overlay_"+source_pin[:12] if version=="v2" and source_pin else "matrix"
+        path=out/f"{family}_{sy}_{version}_{y}_{bundle_number:03}.tar"
         with tarfile.open(path,"w") as tar:
             for member,row in bundle_files:
                 info=tarfile.TarInfo(member.name)
@@ -231,7 +239,14 @@ def publish(plan):
         base=enrich_minutes(markers,sy,y,base)
         interval(base,"1m",USE_FRAMES)
     else:
-        base=enrich_minutes(markers,sy,y,base)
+        raw_base=base
+        base=enrich_minutes(markers,sy,y,raw_base)
+        native_names=[k for k in ("open_interest","long_short_ratio","premium_index","book_imbalance","delta",
+            "large_buy_quote","large_sell_quote","funding_rate","funding_missing","l1_missing","l2_missing","l3_missing",
+            "l4_missing","layer_missing") if k in base]
+        native_names=list(dict.fromkeys([*native_names,*(k for k in base if k not in raw_base.columns)]))
+        native=base.loc[(base.index>=start)&(base.index<end),native_names]
+        if not native.empty:upload_frame(native,"native","1m","_inputs")
         # A UTC midnight is not a gap. Join contiguous verified days before
         # detecting swings, settling targets or evaluating recursive features.
         continuous=[]; number=0
@@ -243,21 +258,41 @@ def publish(plan):
             continuous.append(raw)
         if continuous:
             interval(pd.concat(continuous),"1s",("1s","5s","15s","30s"),f"_i{number:04}")
-        if not matched:
+        # Always include verified minute updates when the original v1 plan is
+        # available. Second-clock partitions above remain independent.
+        if source and any(isinstance(v,dict) and v.get("status")=="OK" for v in markers.values()):
+            from study_layer_overlay import publish_minute_edition
+            def reuse_member(record):
+                manifest.append(dict(record,alias_version="v1",alias_manifest_sha256=source_pin))
+            ok,overlay_frames,overlay_changed=publish_minute_edition(
+                plan,raw_base,context,upload_frame,reuse_member,coverage_out=overlay_coverage,
+                enriched_target=base)
+            if ok:
+                matched.update(overlay_frames)
+        if not overlay_frames and (source or not matched):
             if not markers: raise ValueError("no DATA layer for v2")
             raw=base
-            if not any(k in raw and raw[k].notna().any() for k in ("open_interest","long_short_ratio","book_imbalance","spot_close","taker_ratio")):
+            has_native=any(k in native and native[k].notna().any() for k in ("open_interest","long_short_ratio","book_imbalance","premium_index","delta","large_buy_quote","large_sell_quote","large_trade_buy_notional","large_trade_sell_notional"))
+            if has_native:
+                interval(raw,"1m",USE_FRAMES,"_minute_full" if source else "")
+            elif not matched:
                 raise ValueError("v2 has no verified incremental observations")
-            interval(raw,"1m",USE_FRAMES)
     # A new listing may have zero fully observable events; disclose its coverage.
     flush()
     if not manifest and (base.index.year==y).sum()>240:
         raise RuntimeError("no eligible events were emitted")
     path=out/f"manifest_{sy}_{version}_{y}.csv"
     cols=["symbol","role","year","version","timeframe","kind","rows","sha256","asset_url","member","asset_sha256","byte_offset","byte_length","feature_commit","execution_commit"]
+    if overlay_frames:
+        cols+=["alias_version","alias_manifest_sha256","overlay_v1_manifest_sha256","overlay_changed_ids"]
+        for row in manifest:
+            if row["timeframe"] in overlay_frames and row["kind"] in ("features","events","labels"):
+                row["overlay_v1_manifest_sha256"]=source_pin
+                row["overlay_changed_ids"]=json.dumps(sorted(overlay_changed[row["timeframe"]]),separators=(",",":"))
     pd.DataFrame(manifest,columns=cols).to_csv(path,index=False)
     guard_receipt=out/f"guards_{sy}_{version}_{y}.json"
-    guard_receipt.write_text(json.dumps({"symbol":sy,"version":version,"year":y,"optional_layer_gaps":LAYER_GAPS,**COUNTS}))
+    guard_receipt.write_text(json.dumps({"symbol":sy,"version":version,"year":y,"optional_layer_gaps":LAYER_GAPS,
+        "minute_overlay":{"source_manifest_sha256":source_pin,"timeframes":overlay_coverage},**COUNTS}))
     put(tag,[guard_receipt,path])
     print(json.dumps({"guard":COUNTS,"frames":sorted(matched),"files":len(manifest)}))
 

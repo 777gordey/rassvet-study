@@ -133,13 +133,9 @@ def _manifest(job,work):
     m=pd.read_csv(p)
     if m.empty or set(m.symbol)!={symbol} or set(m.version)!={version} or set(m.year)!={year}:
         raise ValueError("source matrix manifest is empty or has mixed lineage")
-    expected_dir=f"{matrix.URL}events-{version}-{symbol}/"
+    from score_job import validate_member_lineage
     for r in m.itertuples(index=False):
-        if not str(r.asset_url).startswith(expected_dir) or not re.fullmatch(r"[\w.\-]+",str(r.member)):
-            raise ValueError("unapproved release member")
-        if not str(r.member).endswith(".parquet") or int(r.byte_offset)<0 or not 0<int(r.byte_length)<=1_900_000_000:
-            raise ValueError("invalid matrix member byte range")
-        _expected_digest(r.sha256)
+        validate_member_lineage(r)
     if m.member.duplicated().any(): raise ValueError("duplicate matrix member")
     commits=set(m.feature_commit.dropna().astype(str))
     if len(commits)!=1: raise ValueError("matrix feature revision is ambiguous")
