@@ -421,8 +421,14 @@ def reduce(plan, output):
             ranked = public.sort_values(sort, ascending=[False,False,False,False,True])
             pre_shift=ranked[ranked.oos_folds.gt(0)].head(50)
             pre_shift.to_csv(output/"ATTACK_TOP50_SHIFT.csv", index=False)
-            selectable = ranked.verdict.eq("KEEP") & (result["status"] != "UNRELIABLE")
-            ranked[selectable].head(100).to_csv(output/"REVERSAL_ATLAS_TOP.csv", index=False)
+            # TOP is the requested descriptive ranking. Preserve the verdict
+            # and segregate qualified candidates explicitly even when KEEP=0.
+            eligible=ranked.oos_folds.gt(0)&ranked.shift_retention.ge(.2)&ranked.audit_mismatches.eq(0)
+            top=ranked[eligible].head(100).copy()
+            top["qualified_keep"]=top.verdict.eq("KEEP") & (result["status"]!="UNRELIABLE")
+            top["ranking_interpretation"]=np.where(top.qualified_keep,"passes registered gates","descriptive only")
+            top.to_csv(output/"REVERSAL_ATLAS_TOP.csv",index=False)
+            result.update(top_rows=len(top),top_qualified_keep=int(top.qualified_keep.sum()))
             finite_pit=independent=raw_top=0
             if len(all_audit):
                 finite=all_audit[all_audit.passed.notna()]
