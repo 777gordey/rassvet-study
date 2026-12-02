@@ -1,4 +1,5 @@
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -16,7 +17,14 @@ def put(tag, paths):
         if path.stat().st_size>1_900_000_000:
             raise ValueError(f"asset too large {path.name}")
     for attempt in range(5):
-        old=set(gh("release","view",tag,"--json","assets","--jq",".assets[].name").splitlines())
+        old={r["name"]:r for r in json.loads(gh("release","view",tag,"--json","assets"))["assets"]}
+        for p in paths:
+            if p.name in old:
+                with p.open("rb") as stream:
+                    digest="sha256:"+hashlib.file_digest(stream,"sha256").hexdigest()
+                remote=old[p.name].get("digest")
+                if remote and digest!=remote:
+                    raise ValueError(f"immutable asset digest differs: {p.name}")
         missing=[str(p) for p in paths if p.name not in old]
         if not missing:
             return

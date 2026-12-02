@@ -1,0 +1,44 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from ingest import put
+
+
+def main():
+    key=os.environ["PARTITION"]
+    with (Path("/tmp")/os.environ["PLAN_ASSET"]).open() as f:
+        job=json.load(f)[key]
+    mode=job["mode"]
+    if mode=="matrix":
+        from matrix import publish
+        publish(job)
+    elif mode=="score":
+        from score_job import score
+        score(job)
+    elif mode=="reduce":
+        path=Path("reduction_plan.json")
+        path.write_text(json.dumps(job))
+        root=Path("results")
+        subprocess.run([sys.executable,"reduce_study.py","--plan",str(path),"--out",str(root)],check=True)
+        for file in sorted(root.glob("*")):
+            if file.is_file() and file.suffix in (".csv",".parquet",".md",".json"):
+                put(job["tag"],[file])
+        if (root/"REVERSAL_ATLAS_TOP.csv").exists() and job.get("charts"):
+            import charts_study
+            if hasattr(charts_study,"run_from_plan"):
+                charts_study.run_from_plan(job,root)
+                import shutil
+                if (root/"charts").is_dir():
+                    pack=Path(shutil.make_archive("charts","zip",root,"charts"))
+                    put(job["tag"],[pack])
+        done=root/"reduction_complete.json"
+        done.write_text(json.dumps({"inputs":len(job["shards"]),"tag":job["tag"]}))
+        put(job["tag"],[done])
+    else:
+        raise ValueError("unrecognized partition operation")
+
+
+if __name__=="__main__": main()
+

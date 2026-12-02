@@ -1,0 +1,3 @@
+# Chart selection frozen before OOS results
+Use BTCUSDT and three other training coins ranked by median daily (high-low)/close in the last 120 completed UTC days before the seal; report the number of observed complete days. Transfer coins never rank. Per coin select five examples by deterministic timestamp hash, targeting three reversals and two continuations, without conditioning on P&L or feature value. On each chart show up to five distinct ranked instruments that are observed on the event timeframe. Report missing support. The atlas and charts must identify any diagnostic rankings made without KEEP.
+

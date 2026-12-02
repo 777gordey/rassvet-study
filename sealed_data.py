@@ -156,6 +156,10 @@ def year_data(symbol, year, release_funding, dest, inventory):
     if len(funding):
         funding=funding[~funding.index.duplicated(keep="last")]
         frame["funding_rate"]=funding.funding_rate.reindex(frame.index,method="ffill",tolerance=pd.Timedelta("24h"))
+        actual=funding.funding_rate.groupby(funding.index.ceil("min")).sum()
+        frame["funding_settlement"]=actual.reindex(frame.index,fill_value=0)
+        cadence=actual.index.to_series().diff()
+        frame["funding_change"]=actual.diff().where(cadence.eq(cadence.shift())).reindex(frame.index,method="ffill",tolerance=pd.Timedelta("24h"))
     else:
         frame["funding_rate"]=np.nan
     frame["funding_missing"]=frame.funding_rate.isna().astype("uint8")
