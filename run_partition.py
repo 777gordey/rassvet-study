@@ -95,6 +95,15 @@ def main():
         done=root/"reduction_complete.json"
         done.write_text(json.dumps({"inputs":len(job["shards"]),"tag":job["tag"]}))
         put(job["tag"],[done])
+        if (job.get("make_projection") or job["tag"]=="atlas-night-final") and (root/"REVERSAL_ATLAS_FULL.parquet").is_file():
+            remaining=(deadline-datetime.now(timezone.utc)).total_seconds()-100
+            try:
+                if remaining<=30:raise TimeoutError("insufficient remaining serialization time")
+                subprocess.run([sys.executable,"study_projection.py","--out",str(root)],check=True,timeout=min(720,remaining))
+                put(job["tag"],[root/"REVERSAL_ATLAS_MEASURED.parquet",root/"REVERSAL_ATLAS_MEASURED_RECEIPT.json"])
+            except Exception as exc:
+                issue=root/"PROJECTION_GAP.json";issue.write_text(json.dumps({"reason":str(exc)[:360]}))
+                put(job["tag"],[issue])
     else:
         raise ValueError("unrecognized partition operation")
 
