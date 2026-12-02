@@ -184,7 +184,9 @@ def _write_h2(frames, output):
         path.write_text(heading + "H2 UNTESTED. No labelled pullback counts supplied.\n",
                         encoding="utf-8")
         return {"h2_strata": 0}
-    dims = ["version", "role", "symbol", "year", "timeframe", "threshold"]
+    if "event_type" not in h:
+        h["event_type"]="unspecified"
+    dims = ["version", "role", "symbol", "year", "timeframe", "threshold","event_type"]
     h = h[h.regime.isin(["slow_low", "fast"])].copy()
     if h.duplicated(dims+["regime"]).any():
         raise ValueError("duplicate H2 stratum")
@@ -202,15 +204,19 @@ def _write_h2(frames, output):
     wide.to_csv(output/"H2_BY_COIN_YEAR_TIMEFRAME.csv", index=False)
     tr = wide[wide.role.eq("training")]
     counts = tr.verdict.value_counts().to_dict()
+    cohorts = {k:g.verdict.value_counts().to_dict() for k,g in tr.groupby("event_type")}
     path.write_text(heading + "H2 compares closed pullback events. Strata are coin, year, timeframe "
-        "and threshold. Slow and low means speed and volume ratios below one. Fast means speed ratio "
+        "threshold and event type. The onset cohort includes observations before a bounce. The "
+        "bounce cohort is conditional on an initial recovery and does not include direct reversals. "
+        "Slow and low means speed and volume ratios below one. Fast means speed ratio "
         "above one. Overlapping thresholds are reported separately. Counts describe occurrences "
         "and do not establish incremental profit.\n\n"
         + f"Training strata: FOR {counts.get('FOR',0)}, AGAINST {counts.get('AGAINST',0)}, "
           f"TIED {counts.get('TIED',0)}, UNTESTED {counts.get('UNTESTED',0)}.\n\n"
+        + "Per-cohort direction counts: "+json.dumps(cohorts,sort_keys=True)+".\n\n"
         + "See H2_BY_COIN_YEAR_TIMEFRAME.csv for all event counts, both rates and differences.\n",
         encoding="utf-8")
-    return {"h2_strata": len(tr), "h2_stratum_directions": counts}
+    return {"h2_strata": len(tr), "h2_stratum_directions": counts,"h2_by_event_type":cohorts}
 
 
 def reduce(plan, output):
@@ -403,8 +409,15 @@ def _selftest():
         for col in expected.select_dtypes(include=np.number):
             assert np.allclose(got[col],expected[col],equal_nan=True), col
         assert got.verdict.equals(expected.verdict)
+        shards=[dict(args["shards"][0],version=v) for v in ("v1","v2")]
+        merged=reduce({"version":"joint","night_complete":True,"shards":shards},tmp/"joint")
+        jr=pd.read_csv(tmp/"joint"/"FEATURE_REGISTRY.csv")
+        assert merged["candidates"]==2*len(got) and merged["null_scores"]==200,merged
+        assert jr.candidate_id.is_unique and jr.feature_id.nunique()==2
+        assert set(jr.version)=={"v1","v2"} and merged["finality"]=="FINAL_JOINT"
         print(json.dumps({"synthetic":True,"ram_vs_disk_parity":True,"rows":len(got),
-                          "null_scores":result["null_scores"],"h2_strata":result["h2_strata"]}))
+                          "null_scores":result["null_scores"],"h2_strata":result["h2_strata"],
+                          "joint_candidates":merged["candidates"],"joint_null":merged["null_scores"]}))
 
 
 if __name__ == "__main__":

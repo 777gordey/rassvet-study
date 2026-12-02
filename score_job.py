@@ -96,7 +96,7 @@ def score(plan):
             for threshold,group in e.groupby("threshold"):
                 group=group.sort_values("timestamp").reset_index(drop=True)
                 if block==0:
-                    subset=group[group.event_type=="pullback_bounce"]
+                    subset=group[group.event_type.isin(["pullback_onset","pullback_bounce"])]
                     if not subset.empty: h2.append(h2_counts(subset,symbol=sy,timeframe=tf,threshold=threshold,role="training",target_year=y))
                 x=f.reindex(group.timestamp); prior=f.reindex(group.feature_prev_timestamp)
                 x.index=group.index; prior.index=group.index

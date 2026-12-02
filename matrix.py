@@ -229,12 +229,21 @@ def publish(plan):
         base=enrich_minutes(markers,sy,y,base)
         interval(base,"1m",USE_FRAMES)
     else:
-        for i,raw in enumerate(load_layers(markers,sy,y,base)):
-            if not raw.empty:
-                interval(raw,"1s",("1s","5s","15s","30s"),f"_i{i:04}")
+        base=enrich_minutes(markers,sy,y,base)
+        # A UTC midnight is not a gap. Join contiguous verified days before
+        # detecting swings, settling targets or evaluating recursive features.
+        continuous=[]; number=0
+        for raw in load_layers(markers,sy,y,base):
+            if raw.empty: continue
+            if continuous and raw.index[0]-continuous[-1].index[-1]!=pd.Timedelta(seconds=1):
+                interval(pd.concat(continuous),"1s",("1s","5s","15s","30s"),f"_i{number:04}")
+                continuous=[]; number+=1
+            continuous.append(raw)
+        if continuous:
+            interval(pd.concat(continuous),"1s",("1s","5s","15s","30s"),f"_i{number:04}")
         if not matched:
             if not markers: raise ValueError("no DATA layer for v2")
-            raw=enrich_minutes(markers,sy,y,base)
+            raw=base
             if not any(k in raw and raw[k].notna().any() for k in ("open_interest","long_short_ratio","book_imbalance","spot_close","taker_ratio")):
                 raise ValueError("v2 has no verified incremental observations")
             interval(raw,"1m",USE_FRAMES)

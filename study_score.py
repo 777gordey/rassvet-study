@@ -289,6 +289,10 @@ def h2_counts(events, *, symbol, timeframe, threshold, role, target_year=None):
     if not cols.issubset(events):
         return pd.DataFrame()
     e = events.copy()
+    if "event_type" in e:
+        e=e[e.event_type.isin(["pullback_onset","pullback_bounce"])].copy()
+    else:
+        e["event_type"]="pullback"
     e["year"] = _stamp(e.timestamp).dt.year
     if target_year is not None:
         e = e[e.year == int(target_year)]
@@ -298,7 +302,7 @@ def h2_counts(events, *, symbol, timeframe, threshold, role, target_year=None):
     e = e.loc[pref].copy()
     e["regime"] = np.select([(s[pref] < 1) & (v[pref] < 1), s[pref] > 1],
                             ["slow_low", "fast"], default="other")
-    r = e.groupby(["year", "regime"]).reverse.agg(n="count", reverses="sum").reset_index()
+    r = e.groupby(["year","event_type","regime"]).reverse.agg(n="count", reverses="sum").reset_index()
     r["continues"] = r.n - r.reverses
     r["continuation_rate"] = r.continues / r.n
     return r.assign(symbol=symbol, timeframe=timeframe, threshold=str(threshold), role=role)
