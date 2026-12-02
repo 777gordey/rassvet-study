@@ -122,7 +122,7 @@ def score(plan):
                                    timeframe=tf,threshold=threshold,metadata=meta,target_year=y)
                 del x,prior
                 if result.empty: continue
-                rows=result[~result.is_null].groupby(["feature_id","family","timeframe","threshold","target"],as_index=False).agg(AUC=("AUC","mean"))
+                rows=result[~result.is_null].groupby(["feature_id","family","timeframe","threshold","target","params","definition_ref"],as_index=False,dropna=False).agg(AUC=("AUC","mean"),IC=("IC","mean"),decile_net_bp=("decile_net_bp","mean"))
                 rows["verdict"]="UNSURE"; rows["reason"]="global null, multiplicity, stability and audit pending"
                 rows.to_csv(registry_path,mode="a",header=not registry_path.exists(),index=False)
                 # Null-only or insufficient data can change inferred types.
@@ -159,10 +159,14 @@ def score(plan):
         (pd.concat(parts,ignore_index=True) if parts else pd.DataFrame()).to_parquet(p,index=False,compression="zstd")
     if not registry_path.exists(): registry_path.write_text("feature_id,verdict,reason\n")
     tag=f"events-{v}-{sy}"
-    put(tag,[fp,ap,hp,registry_path])
+    from reduce_study import compact_fold_shard
+    cp=out/f"compact_{sy}_{v}_{y}.parquet"
+    compact=compact_fold_shard(fp,cp,symbol=sy,year=y,version=v)
+    if compact: compact["asset"]=cp.name
+    put(tag,[fp,ap,hp,registry_path]+([cp] if compact else []))
     complete=out/f"scores_{sy}_{v}_{y}_complete.json"
     complete.write_text(json.dumps({"symbol":sy,"year":y,"version":v,"folds":pq.ParquetFile(fp).metadata.num_rows,
-                                   "audit_rows":sum(len(a) for a in audits),"feature_commit":os.environ["GITHUB_SHA"]}))
+                                   "audit_rows":sum(len(a) for a in audits),"compact":compact,"feature_commit":os.environ["GITHUB_SHA"]}))
     put(tag,[complete])
 
 

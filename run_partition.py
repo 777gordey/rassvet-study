@@ -42,7 +42,7 @@ def main():
         if (root/"REVERSAL_ATLAS_TOP.csv").exists() and job.get("charts"):
             import charts_study
             if hasattr(charts_study,"run_from_plan"):
-                charts_study.run_from_plan(job,root)
+                charts_study.run_from_plan(dict(job,shards=job.get("chart_shards",job["shards"])),root)
                 import shutil
                 if (root/"charts").is_dir():
                     pack=Path(shutil.make_archive("charts","zip",root,"charts"))

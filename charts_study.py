@@ -25,7 +25,7 @@ import pandas as pd
 from sealed_data import SEAL, guard
 
 
-TF = {"1m":60,"3m":180,"5m":300,"15m":900,"30m":1800,"1h":3600,"2h":7200,
+TF = {"1s":1,"5s":5,"15s":15,"30s":30,"1m":60,"3m":180,"5m":300,"15m":900,"30m":1800,"1h":3600,"2h":7200,
       "4h":14400,"12h":43200,"1d":86400,"1w":604800,"1M":2678400}
 
 
@@ -58,16 +58,17 @@ def _strata(registry):
                  & registry.oos_folds.gt(0) & registry.audit_mismatches.eq(0)
                  & registry.shift_retention.ge(.2)].copy()
     r["is_keep"] = r.verdict.eq("KEEP")
+    if "version" not in r: r["version"]="v1"
     r = r.sort_values(["is_keep","years_same_sign","coins_same_sign","decile_net_bp","AUC","candidate_id"],
                       ascending=[False,False,False,False,False,True])
     groups = []
     seen = set()
     for row in r.itertuples(index=False):
-        key = (row.timeframe, str(row.threshold))
+        key = (row.version,row.timeframe,str(row.threshold))
         if key in seen:
             continue
         seen.add(key)
-        sub = r[(r.timeframe==key[0]) & (r.threshold.astype(str)==key[1])]
+        sub = r[(r.version==key[0]) & (r.timeframe==key[1]) & (r.threshold.astype(str)==key[2])]
         first = sub.drop_duplicates("feature_id").head(5)
         groups.append((key,first))
     return sorted(groups,key=lambda g:-len(g[1]))
@@ -90,12 +91,12 @@ def _examples(e, symbol):
     return pd.concat([d[d.reverse.eq(1)].head(3),d[d.reverse.eq(0)].head(2)]).sort_values("timestamp")
 
 
-def _plot(row, series, minutes, ranks, symbol, tf, threshold, dest):
+def _plot(row, series, minutes, ranks, symbol, tf, threshold, version, dest):
     decision=pd.Timestamp(row.timestamp)
     resolution=pd.Timestamp(row.resolution)
     span=pd.Timedelta(seconds=TF[tf])
-    left=decision - 24*span
-    right=min(SEAL,resolution+8*span)
+    left=decision - max(24*span,pd.Timedelta(minutes=2))
+    right=min(SEAL,resolution+max(8*span,pd.Timedelta(minutes=2)))
     px=minutes.loc[left:right,"close"].dropna().sort_index()
     if px.empty or not px.index.min()<=decision or not px.index.max()>=resolution:
         return "missing price coverage at decision or resolution"
@@ -114,7 +115,7 @@ def _plot(row, series, minutes, ranks, symbol, tf, threshold, dest):
     axes=np.atleast_1d(axes)
     navy="#172a3a"; red="#b4483f"; blue="#216487"; green="#247151"
     verdict="REVERSE" if row.reverse==1 else "CONTINUE"
-    fig.suptitle(f"{symbol}   {verdict}   {tf} bars, {threshold} swing",x=.105,
+    fig.suptitle(f"{symbol}   {verdict}   {version} · {tf} bars, {threshold} swing",x=.105,
                  ha="left",fontweight="bold",color=navy,fontsize=15)
     ax=axes[0]
     ax.plot(clocks.to_numpy(),envelope["last"],color=navy,linewidth=1.3)
@@ -129,6 +130,9 @@ def _plot(row, series, minutes, ranks, symbol, tf, threshold, dest):
             ax.scatter(values.index,values,s=6,color=blue,alpha=.72,rasterized=True)
             if decision in values.index:
                 ax.scatter([decision],[values.loc[decision]],s=18,color=navy,zorder=3)
+        else:
+            ax.text(.01,.5,"No observation in this window",transform=ax.transAxes,
+                    color="#666666",fontsize=8,va="center")
         ax.set_ylabel(rank.feature_id.replace("F_"+tf+"__","").replace("__"," "),
                       rotation=0,ha="right",va="center",fontsize=7)
         ax.text(.996,.92,f"{rank.verdict}  |  OOS AUC {rank.AUC:.3f}",ha="right",va="top",
@@ -144,8 +148,9 @@ def _plot(row, series, minutes, ranks, symbol, tf, threshold, dest):
     locator=mdates.AutoDateLocator(minticks=3,maxticks=8)
     axes[-1].xaxis.set_major_locator(locator)
     axes[-1].xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator))
-    fig.text(.10,.012,"Green dashed = decision. Red dotted = resolution. Feature dots are saved "
-             "closed-bar observations. Later dots describe the realised path.",fontsize=8,color="#41586b")
+    note=(" One-minute price cannot resolve intraminute price changes." if TF[tf]<60 else "")
+    fig.text(.06,.012,"Green dashed = decision. Red dotted = resolution. Feature dots are saved observations."
+             +note,fontsize=8,color="#41586b")
     fig.subplots_adjust(left=.205,right=.98,top=.88,bottom=.105,hspace=.22)
     fig.savefig(dest,dpi=130)
     plt.close(fig)
@@ -185,35 +190,37 @@ def make_charts(plan, registry, output, merged=None, minute_reader=None, manifes
     for symbol in picks:
         available={}
         for sh in shards:
-            if sh["symbol"]!=symbol or sh.get("version","v1")!="v1":
+            if sh["symbol"]!=symbol:
                 continue
             year=int(sh["year"])
-            if year in available:
-                raise ValueError("duplicate chart coin-year")
+            version=sh.get("version","v1")
+            if (version,year) in available:
+                raise ValueError("duplicate chart coin-year-version")
             try:
                 guard(min(SEAL,pd.Timestamp(f"{year}-12-31T23:59:59Z")))
                 if merged is None:
-                    m=manifest_reader(symbol,"v1",year,required=False)
+                    m=manifest_reader(symbol,version,year,required=False)
                 else:
-                    m=merged[(merged.symbol==symbol)&(merged.year==year)&(merged.version=="v1")]
-                if len(m): available[year]=m
+                    m=merged[(merged.symbol==symbol)&(merged.year==year)&(merged.version==version)]
+                if len(m): available[version,year]=m
             except Exception as exc:
                 gaps.append({"symbol":symbol,"year":year,"stage":"manifest","reason":str(exc)})
         if not available or not ranks:
             gaps.append({"symbol":symbol,"stage":"examples",
-                         "reason":"no dated event manifest or no ranked shift-surviving minute instrument"})
+                         "reason":"no dated event manifest or no ranked shift-surviving instrument"})
             continue
         examples=pd.DataFrame()
         event_cache={}
-        for (tf,threshold), top in ranks:
+        for (version,tf,threshold), top in ranks:
             parts=[]
-            for year,m in available.items():
+            for (edition,year),m in available.items():
+                if edition!=version: continue
                 if not ((m.timeframe==tf)&(m.kind=="events")).any(): continue
                 try:
                     cols=["timestamp","resolution","event_type","threshold","direction","reverse"]
-                    if (tf,year) not in event_cache:
-                        event_cache[tf,year]=frame_reader(m,tf,"events",cols)
-                    group=event_cache[tf,year]
+                    if (edition,tf,year) not in event_cache:
+                        event_cache[edition,tf,year]=frame_reader(m,tf,"events",cols)
+                    group=event_cache[edition,tf,year]
                     if len(group):
                         parts.append(group[group.threshold.astype(str)==threshold])
                 except Exception as exc:
@@ -222,20 +229,20 @@ def make_charts(plan, registry, output, merged=None, minute_reader=None, manifes
                 possible=_examples(pd.concat(parts,ignore_index=True),symbol)
                 if len(possible)>len(examples):
                     examples=possible
-                    chosen=(tf,threshold,top)
+                    chosen=(version,tf,threshold,top)
                 if len(examples)==5: break
         if examples.empty:
             gaps.append({"symbol":symbol,"stage":"examples","reason":"zero resolved candidate events"})
             continue
-        tf,threshold,top=chosen
+        version,tf,threshold,top=chosen
         if len(top)<5:
             gaps.append({"symbol":symbol,"stage":"overlays","reason":f"only {len(top)}/5 ranked instruments"})
         series_cache={}; price_cache={}
         for row in examples.itertuples(index=False):
             try:
                 margin=pd.Timedelta(seconds=TF[tf])
-                left=pd.Timestamp(row.timestamp)-24*margin
-                right=min(SEAL,pd.Timestamp(row.resolution)+8*margin)
+                left=pd.Timestamp(row.timestamp)-max(24*margin,pd.Timedelta(minutes=2))
+                right=min(SEAL,pd.Timestamp(row.resolution)+max(8*margin,pd.Timedelta(minutes=2)))
                 frames=[]; prices=[]
                 for year in range(max(2019,left.year),right.year+1):
                     guard(min(SEAL,pd.Timestamp(f"{year}-12-31T23:59:59Z")))
@@ -243,26 +250,31 @@ def make_charts(plan, registry, output, merged=None, minute_reader=None, manifes
                         price_cache[year]=minute_reader(symbol,year,columns=["close"])
                     if not price_cache[year].empty:
                         prices.append(price_cache[year].loc[left:right])
-                    if year in available:
+                    if (version,year) in available:
                         if year not in series_cache:
-                            series_cache[year]=frame_reader(available[year],tf,"features",top.feature_id.tolist())
+                            series_cache[year]=frame_reader(available[version,year],tf,"features",top.feature_id.tolist())
                         if not series_cache[year].empty:
                             frames.append(series_cache[year].loc[left:right])
                 if not prices or not frames:
                     raise ValueError("missing price or feature partition")
                 px=pd.concat(prices).sort_index(); f=pd.concat(frames).sort_index()
                 f=f[~f.index.duplicated(keep="last")]
-                name=f"{symbol}_{pd.Timestamp(row.timestamp):%Y%m%dT%H%M%SZ}_{'REVERSE' if row.reverse else 'CONTINUE'}.png"
-                problem=_plot(row,f,px,top,symbol,tf,threshold,output/name)
+                name=f"{symbol}_{version}_{pd.Timestamp(row.timestamp):%Y%m%dT%H%M%SZ}_{'REVERSE' if row.reverse else 'CONTINUE'}.png"
+                problem=_plot(row,f,px,top,symbol,tf,threshold,version,output/name)
                 if problem: raise ValueError(problem)
+                missing=[fid for fid in top.feature_id if not f[fid].notna().any()]
+                if missing:
+                    gaps.append({"symbol":symbol,"timestamp":str(row.timestamp),"stage":"overlays",
+                                 "reason":"No observed values for "+", ".join(missing)})
                 records.append(dict(symbol=symbol,filename=name,timestamp=str(row.timestamp),
                     resolution=str(row.resolution),outcome="REVERSE" if row.reverse else "CONTINUE",
-                    timeframe=tf,threshold=threshold,selection_hash=row.selection_hash,
-                    feature_ids="|".join(top.feature_id),verdicts="|".join(top.verdict)))
+                    version=version,timeframe=tf,threshold=threshold,selection_hash=row.selection_hash,
+                    feature_ids="|".join(top.feature_id),verdicts="|".join(top.verdict),
+                    missing_ids="|".join(missing)))
             except Exception as exc:
                 gaps.append({"symbol":symbol,"timestamp":str(row.timestamp),"stage":"plot","reason":str(exc)})
     pd.DataFrame(records,columns=["symbol","filename","timestamp","resolution","outcome","timeframe",
-                 "threshold","selection_hash","feature_ids","verdicts"]).to_csv(output/"CHART_INDEX.csv",index=False)
+                 "version","threshold","selection_hash","feature_ids","verdicts","missing_ids"]).to_csv(output/"CHART_INDEX.csv",index=False)
     result={"written":len(records),"requested":20,"symbols":picks,"training_universe":len(universe),
             "volatility_complete_universe":int(v.complete_days.eq(120).sum()),
             "gaps":gaps,"examples":"seeded stratified examples, independent of feature values and P&L"}
@@ -279,10 +291,6 @@ def run_from_plan(job, root, merged=None):
     output.mkdir(parents=True,exist_ok=True)
     guard(SEAL)
     reg=pd.read_csv(root/"FEATURE_REGISTRY.csv")
-    # Minute price paths and minute matrices provide honest examples for v1.
-    # A joint reduction's v2 ranks must never be plotted against v1 observations.
-    if "version" in reg:
-        reg=reg[reg.version.eq("v1")]
     orig=(matrix.CACHE,score_job.CACHE)
     with tempfile.TemporaryDirectory(dir=output) as temp:
         score_job.CACHE=matrix.CACHE=Path(temp)

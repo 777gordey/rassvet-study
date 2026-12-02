@@ -113,6 +113,61 @@ def _validate_shard(conn, raw, symbol, year):
         raise ValueError(f"{symbol} {year}: invalid={invalid}, duplicates={bool(duplicate)}, roles={roles}")
 
 
+def compact_fold_shard(folds_path,output_path,*,symbol,year,version):
+    """Freeze exact quarterly sufficient statistics once on the producing runner.
+
+    The compact asset retains all real/null/shuffled and paired-lag counts and
+    sums for one coin-year-version. Its receipt pins the original folds digest.
+    """
+    year=int(year)
+    if year>SEAL.year:guard(f"{year}-12-31T23:59:59Z")
+    guard(min(SEAL,pd.Timestamp(f"{year}-12-31T23:59:59Z")))
+    folds_path=Path(folds_path);output_path=Path(output_path)
+    with folds_path.open("rb") as f:source_sha=hashlib.file_digest(f,"sha256").hexdigest()
+    rows=pq.ParquetFile(folds_path).metadata.num_rows
+    if not rows:return None
+    meta={"format":"study-sufficient-1","symbol":symbol,"year":year,"version":version,
+          "source_sha256":source_sha,"source_rows":rows}
+    dimensions=", ".join(META)
+    with duckdb.connect() as con:
+        con.execute("set threads=2");con.execute("set memory_limit='3GB'")
+        raw=_parquet([folds_path])
+        _validate_shard(con,raw,symbol,year)
+        q=f"select *,{_literal(version)} as version from {raw}"
+        con.execute(f"copy (select {dimensions},{_summation_sql()} from ({q}) group by {dimensions}) "
+                    f"to {_literal(output_path)} (format parquet,compression zstd,"
+                    f"kv_metadata {{study_compact:{_literal(json.dumps(meta,sort_keys=True))}}})")
+    with output_path.open("rb") as f:sha=hashlib.file_digest(f,"sha256").hexdigest()
+    return {**meta,"sha256":sha,"compact_rows":pq.ParquetFile(output_path).metadata.num_rows,
+        "bytes":output_path.stat().st_size,"source_bytes":folds_path.stat().st_size}
+
+
+def _verified_compact(con,row,unit,end):
+    spec=row.get("compact")
+    if not isinstance(spec,dict) or not spec.get("sha256") or not spec.get("source_sha256"):
+        raise ValueError("compact and source pins are required")
+    p,sha=_download(spec,unit/"sufficient.parquet",end)
+    guard(end)
+    pf=pq.ParquetFile(p)
+    meta=json.loads((pf.metadata.metadata or {})[b"study_compact"])
+    for k in ("symbol","year","version"):
+        if str(meta[k])!=str(row[k]):raise ValueError(f"compact {k} mismatch")
+    if meta["format"]!="study-sufficient-1" or meta["source_sha256"]!=spec["source_sha256"]:
+        raise ValueError("compact source lineage mismatch")
+    if isinstance(row.get("folds"),dict) and row["folds"].get("sha256") and row["folds"]["sha256"]!=meta["source_sha256"]:
+        raise ValueError("independent folds pin differs from compact")
+    raw=_parquet([p])
+    n,bad,distinct=con.execute(f"""
+        select sum(fold_rows),count(*) filter(where fold_rows not between 1 and 4 or
+              AUC_n not between 0 and fold_rows or symbol is distinct from ? or
+              year is distinct from ? or version is distinct from ?),count(distinct candidate_id)
+        from {raw}
+        """,[row["symbol"],row["year"],row["version"]]).fetchone()
+    if int(n)!=int(meta["source_rows"]) or bad or distinct!=pf.metadata.num_rows:
+        raise ValueError("invalid compact counts or repeated candidate")
+    return raw,sha,meta
+
+
 def _grouped_stability(conn, view, group, scope):
     column = "symbol" if group == "coins" else "year"
     return conn.execute(f"""
@@ -269,21 +324,34 @@ def reduce(plan, output):
                 unit = Path(unit)
                 try:
                     inputs, checks = {}, {}
-                    for kind in ("folds","audit","h2"):
+                    compact_view=compact_problem=None
+                    if row.get("compact"):
+                        try:
+                            compact_view,sha,cm=_verified_compact(conn,row,unit,end)
+                            checks["compact"]=[sha]
+                            checks["folds"]=[cm["source_sha256"]]
+                        except Exception as exc:
+                            compact_problem=f"{type(exc).__name__}: {exc}"
+                    resources=("audit","h2") if compact_view else ("folds","audit","h2")
+                    for kind in resources:
                         inputs[kind], checks[kind] = [], []
                         for j, src in enumerate(_locations(row.get(kind))):
                             path, digest = _download(src, unit/f"{kind}_{j}.parquet", end)
                             inputs[kind].append(path)
                             checks[kind].append(digest)
-                    if not inputs["folds"]:
+                    if not compact_view and not inputs["folds"]:
                         raise ValueError("no fold asset in shard")
                     guard(end)
-                    raw = _parquet(inputs["folds"])
-                    _validate_shard(conn, raw, symbol, year)
                     v = _literal(version)
                     prefix = f"{v} || '::' || " if joint else ""
-                    raw = (f"(select * exclude(candidate_id,feature_id), {v} as version,"
-                           f"{prefix}candidate_id as candidate_id,{prefix}feature_id as feature_id from {raw})")
+                    if compact_view:
+                        raw=(f"(select * replace({prefix}candidate_id as candidate_id,"
+                             f"{prefix}feature_id as feature_id) from {compact_view})")
+                    else:
+                        raw=_parquet(inputs["folds"])
+                        _validate_shard(conn,raw,symbol,year)
+                        raw=(f"(select * exclude(candidate_id,feature_id), {v} as version,"
+                             f"{prefix}candidate_id as candidate_id,{prefix}feature_id as feature_id from {raw})")
                     local_extra = {}
                     for kind in ("audit","h2"):
                         if inputs[kind]:
@@ -307,14 +375,16 @@ def reduce(plan, output):
                             local_extra[kind] = frame
                     dest = compressed/f"shard_{i}.parquet"
                     dimensions = ", ".join(META)
-                    conn.execute(f"copy (select {dimensions}, {_summation_sql()} from {raw} "
-                                 f"group by {dimensions}) to {_literal(dest)} (format parquet,compression zstd)")
+                    agg=(f"select * from {raw}" if compact_view else
+                         f"select {dimensions}, {_summation_sql()} from {raw} group by {dimensions}")
+                    conn.execute(f"copy ({agg}) to {_literal(dest)} (format parquet,compression zstd)")
                     for kind, storage in (("audit",audit),("h2",h2)):
                         if kind in local_extra:
                             storage.append(local_extra[kind])
                     summaries.append(dest)
                     receipts.append({"ordinal": i, "symbol": symbol, "year": year,
-                                     "version": row.get("version"), "sha256": checks})
+                                     "version": row.get("version"), "sha256": checks,
+                                     "compact_used":bool(compact_view),"compact_fallback_reason":compact_problem})
                 except Exception as exc:
                     failed.append({"symbol": symbol, "year": year, "version": version,
                                    "error": f"{type(exc).__name__}: {exc}"})
@@ -334,7 +404,8 @@ def reduce(plan, output):
             registry["ranking_scope"]=finality
         if joint and not registry.empty:
             registry["feature_id"]=registry.feature_id.str.split("::",n=1).str[1]
-        result.update(shards=len(receipts), shards_requested=len(seen), failed_shards=failed)
+        result.update(shards=len(receipts), shards_requested=len(seen), failed_shards=failed,
+                      compact_shards=sum(r["compact_used"] for r in receipts))
         result.update(_write_h2(h2, output))
         if len(all_audit):
             checks = all_audit.groupby("check")["passed"].agg(
@@ -348,9 +419,31 @@ def reduce(plan, output):
             public = registry.drop(columns=[c for c in registry if c.startswith("transfer_")])
             sort = ["years_same_sign","coins_same_sign","decile_net_bp","AUC","candidate_id"]
             ranked = public.sort_values(sort, ascending=[False,False,False,False,True])
-            ranked[ranked.oos_folds.gt(0)].head(50).to_csv(output/"ATTACK_TOP50_SHIFT.csv", index=False)
+            pre_shift=ranked[ranked.oos_folds.gt(0)].head(50)
+            pre_shift.to_csv(output/"ATTACK_TOP50_SHIFT.csv", index=False)
             selectable = ranked.verdict.eq("KEEP") & (result["status"] != "UNRELIABLE")
             ranked[selectable].head(100).to_csv(output/"REVERSAL_ATLAS_TOP.csv", index=False)
+            finite_pit=independent=raw_top=0
+            if len(all_audit):
+                finite=all_audit[all_audit.passed.notna()]
+                finite_pit=len(finite[finite.check.isin(["pit","pit_raw"])].drop_duplicates(
+                    ["version","symbol","timestamp","feature_id"]))
+                full_refs=finite[finite.check=="independent_catalog"]
+                independent=full_refs.feature_id.str.split("__",n=1).str[-1].nunique()
+                direct=finite[finite.check=="pit_raw"][["version","feature_id"]].drop_duplicates()
+                raw_top=len(pre_shift.merge(direct,on=["version","feature_id"]))
+            result.update(distinct_feature_ids=int(registry.feature_id.nunique()),
+                distinct_scored_feature_ids=int(registry.loc[registry.oos_folds.gt(0),"feature_id"].nunique()),
+                distinct_kept_feature_ids=int(registry.loc[registry.verdict.eq("KEEP"),"feature_id"].nunique()),
+                finite_unique_pit_triples=int(finite_pit),independent_catalog_formulas_tested=int(independent),
+                top_shift_retention_measured=int(pre_shift.shift_retention.notna().sum()),
+                top_shift_tested=int(pre_shift[["AUC","shift_auc"]].notna().all(axis=1).sum()),
+                top_shift_candidates=len(pre_shift),top_raw_prefix_checked=int(raw_top))
+            result["attack_coverage_complete"]=bool(finite_pit>=1000 and independent>=10
+                and len(pre_shift)==50 and result["top_shift_tested"]==50
+                and min(result["null_scores"],result["shuffle_null_scores"])>=500
+                and raw_top==len(pre_shift) and result["shuffled_pass_waiting_for_pit"]==0
+                and result["real_pass_waiting_for_pit"]==0)
             # The diagnostic table remains informative when no instrument clears
             # all gates. Its verdict column is preserved in each grouped export.
             breakdown = ranked[ranked.oos_folds.gt(0) & ranked.audit_mismatches.eq(0)
@@ -390,6 +483,11 @@ def reduce(plan, output):
             txt += (f"Shift retention below 20%: {result['shift_leaks']}. "
                     f"Fewer than three agreeing years or two agreeing coins: {result['bull_luck']}. "
                     f"Candidates with an audit mismatch: {result['pit_mismatch_candidates']}.\n\n")
+            txt += (f"Distinct feature IDs with a finite OOS result: {result['distinct_scored_feature_ids']}. "
+                    f"Distinct feature IDs represented in KEEP: {result['distinct_kept_feature_ids']}. "
+                    f"Finite, unique point-in-time comparisons: {finite_pit}/1000. "
+                    f"Independently recomputed full-catalog formulas: {independent}/10. "
+                    f"Full raw-input checks for the top candidate rows: {raw_top}/{len(pre_shift)}.\n\n")
             txt += ("FEATURE_REGISTRY.csv contains global multiplicity-adjusted results. "
                     "REVERSAL_ATLAS_FULL.parquet contains coin-year metrics and valid-fold counts. "
                     "REVERSAL_ATLAS_TOP.csv lists up to 100 verified survivors in stability order. "
@@ -437,10 +535,22 @@ def _selftest():
         from pit_followup import plan_followup
         jobs=plan_followup(tmp/"joint",{"version":"joint","shards":shards})
         assert len(jobs["jobs"])==2 and sum(len(r["targets"]) for r in jobs["jobs"])==4,jobs
+        compact_shards=[]
+        for shard in shards:
+            path=tmp/f"compact_{shard['version']}.parquet"
+            meta=compact_fold_shard(tmp/"f.parquet",path,symbol="SYNTH",year=2021,version=shard["version"])
+            compact_shards.append(dict(shard,folds=str(tmp/"intentionally_absent_raw.parquet"),
+                                       compact={"url":str(path),"sha256":meta["sha256"],
+                                                "source_sha256":meta["source_sha256"]}))
+        small=reduce({"version":"joint","night_complete":True,"shards":compact_shards},tmp/"small")
+        sr=pd.read_csv(tmp/"small"/"FEATURE_REGISTRY.csv")
+        pd.testing.assert_frame_equal(jr,sr,check_exact=True)
+        assert small["compact_shards"]==2
         print(json.dumps({"synthetic":True,"ram_vs_disk_parity":True,"rows":len(got),
                           "null_scores":result["null_scores"],"h2_strata":result["h2_strata"],
                           "joint_candidates":merged["candidates"],"joint_null":merged["null_scores"],
-                          "raw_followup_jobs":len(jobs["jobs"])}))
+                          "raw_followup_jobs":len(jobs["jobs"]),"compact_exact_parity":True,
+                          "shard_bytes":[meta["source_bytes"],meta["bytes"]]}))
 
 
 if __name__ == "__main__":

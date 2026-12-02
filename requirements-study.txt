@@ -1,0 +1,9 @@
+numpy
+pandas
+pyarrow
+scipy
+numba
+duckdb
+requests
+matplotlib
+
