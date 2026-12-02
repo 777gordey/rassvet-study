@@ -5,7 +5,7 @@ No release listing or mutable branch is used to infer availability.
 """
 import calendar
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 import hashlib
 import json
@@ -48,6 +48,12 @@ class Asset:
     end: pd.Timestamp
     frequency: str
     layer: str
+    symbol: str = ""
+    next_sibling: str = ""
+
+
+class SourceOverlap(ValueError):
+    """Two signed inputs could compete for the same observations."""
 
 
 def _assets(markers,symbol,layer,year,freq):
@@ -59,14 +65,16 @@ def _assets(markers,symbol,layer,year,freq):
     urls=_list(marker.get("asset_urls"))
     hashes=marker.get("sha256s",marker.get("sha256"))
     if isinstance(hashes,dict):
-        digests={url:hashes.get(url,hashes.get(url.rsplit("/",1)[-1])) for url in urls}
+        digests=[hashes.get(url,hashes.get(url.rsplit("/",1)[-1])) for url in urls]
     else:
         hashes=_list(hashes)
         if len(hashes)!=len(urls):
             raise ValueError(f"{symbol} {layer}: missing per-asset digests")
-        digests=dict(zip(urls,hashes))
+        digests=hashes
     out=[]
-    for url in urls:
+    seen_urls={}
+    seen_content={}
+    for url,digest in zip(urls,digests):
         split=urlsplit(url)
         prefix=f"/gordey1gog-a11y/rassvet-data/releases/download/data-v1-{symbol}/"
         if split.scheme!="https" or split.netloc!="github.com" or not split.path.startswith(prefix) or split.query or split.fragment:
@@ -75,23 +83,46 @@ def _assets(markers,symbol,layer,year,freq):
         m=_NAME.fullmatch(name)
         if m is None or m["symbol"]!=symbol or m["layer"]!=layer:
             raise ValueError(f"Unverified DATA file period or layer: {name}")
-        if int(m["month"][:4])!=year or m["freq"]!=freq:
+        if m["freq"]!=freq or int(m["month"][:4])!=year:
             continue
         y,month=int(m["month"][:4]),int(m["month"][4:])
         lo=max(date(y,month,1),date.fromisoformat(m["lo"]))
-        hi=min(date(y,month,calendar.monthrange(y,month)[1]),date.fromisoformat(m["hi"]))
-        if hi<lo:
+        unit_lo,unit_hi=date.fromisoformat(m["lo"]),date.fromisoformat(m["hi"])
+        guard(pd.Timestamp(unit_hi,tz="UTC")+pd.Timedelta(days=1)-pd.Timedelta(milliseconds=1))
+        if (unit_lo>unit_hi or date(y,month,calendar.monthrange(y,month)[1])<unit_lo
+                or date(y,month,1)>unit_hi):
             raise ValueError("Asset month lies outside marked period")
+        # Two producer generations coexist: historical files rotate every
+        # month; later L1/L2/L4 rotate only at the declared unit end. The
+        # suffix identifies the first observed month, never the annual end.
+        hi=(min(date(y,month,calendar.monthrange(y,month)[1]),unit_hi) if layer=="L3"
+            else unit_hi)
         first=pd.Timestamp(lo,tz="UTC")
         end=pd.Timestamp(hi,tz="UTC")+pd.Timedelta(days=1)-pd.Timedelta(milliseconds=1)
         guard(end)
-        digest=digests[url]
         if not isinstance(digest,str) or not re.fullmatch(r"[a-fA-F0-9]{64}",digest):
             raise ValueError(f"Invalid digest for {name}")
-        out.append(Asset(url,digest.lower(),first,end,freq,layer))
+        digest=digest.lower()
+        if url in seen_urls and seen_urls[url]!=digest:
+            raise SourceOverlap("same READY URL has different SHA-256 pins")
+        seen_urls[url]=digest
+        identity=(symbol,layer,freq,unit_lo,unit_hi,first,hi)
+        if digest in seen_content:
+            if seen_content[digest]!=identity:
+                raise SourceOverlap("identical signed bytes have conflicting declared periods")
+            k="identical_asset_references_collapsed"
+            COUNTS[k]=COUNTS.get(k,0)+1
+            continue
+        seen_content[digest]=identity
+        out.append(Asset(url,digest,first,end,freq,layer,symbol))
     out.sort(key=lambda x:x.first)
-    if any(a.end>=b.first for a,b in zip(out,out[1:])):
-        raise ValueError(f"Overlapping READY assets for {symbol} {layer} {year} {freq}")
+    for i,(a,b) in enumerate(zip(out,out[1:])):
+        if a.first==b.first:
+            raise SourceOverlap(f"distinct signed sources have the same start: {a.digest} and {b.digest}")
+        if a.end>=b.first:
+            # A sibling bounds the earlier file; its actual footer must prove
+            # disjointness. A missing sibling is never evidence of missing rows.
+            out[i]=replace(a,end=b.first-pd.Timedelta(milliseconds=1),next_sibling=b.digest)
     return out
 
 
@@ -132,28 +163,56 @@ def _batches(asset,lower=None,upper=None):
         if "ts" not in file.schema.names:
             raise ValueError("DATA timestamp field ts missing")
         col=file.schema.names.index("ts")
+        bounds=[]
         for group in range(file.num_row_groups):
             stats=file.metadata.row_group(group).column(col).statistics
             if not stats or not stats.has_min_max:
                 raise ValueError("DATA rowgroup has no timestamp range")
             latest=guard(int(stats.max))
             earliest=guard(int(stats.min))
-            # Daily metrics may repeat the adjacent midnight. Both footer
-            # bounds must pass the global seal before any rows are read.
-            if latest<asset.first or earliest>asset.end:
-                COUNTS["boundary_rows_dropped"]+=file.metadata.row_group(group).num_rows
-                continue
+            if earliest<asset.first or earliest>latest or latest>asset.end+pd.Timedelta(milliseconds=1):
+                if asset.next_sibling and latest>asset.end:
+                    raise SourceOverlap(f"signed time ranges overlap: {asset.digest} and {asset.next_sibling}")
+                raise ValueError("footer timestamp outside declared asset unit or mislabeled epoch")
+            if bounds and earliest<=bounds[-1][1]:
+                raise SourceOverlap("overlapping or unordered row-group ranges in "+asset.digest)
+            bounds.append((earliest,latest))
+        # Every footer is checked before the first data page, even when the
+        # requested prefix excludes a later offending row group.
+        for group,(earliest,latest) in enumerate(bounds):
             if (lower is not None and latest<lower) or (upper is not None and earliest>upper):
                 continue
             guard(latest)
             block=file.read_row_group(group).to_pandas()
             if block.empty:
                 continue
-            raw_ts=block.pop("ts")
-            ts=pd.to_datetime(np.where(raw_ts>10**14,raw_ts//1000,raw_ts),unit="ms",utc=True)
+            raw_ts=block["ts"]
+            if raw_ts.isna().any() or (raw_ts.gt(10**14).any() and not raw_ts.gt(10**14).all()):
+                raise ValueError("null/mixed timestamp units in DATA row group")
+            ts=pd.to_datetime(raw_ts,unit="us" if raw_ts.iloc[0]>10**14 else "ms",utc=True)
             guard(ts.max())
-            if ts.min()<earliest or ts.max()>latest or not ts.is_monotonic_increasing or ts.duplicated().any():
+            if ts.min()!=earliest or ts.max()!=latest:
                 raise ValueError("DATA rowgroup timestamp mismatch")
+            block["ts"]=ts
+            if asset.symbol and "symbol" in block:
+                exact=block.symbol.eq(asset.symbol)
+                excluded=int((~exact).sum())
+                if excluded:
+                    key="other_contract_rows_excluded"
+                    COUNTS[key]=COUNTS.get(key,0)+excluded
+                if not exact.any():
+                    raise ValueError("no rows match the signed asset's exact symbol")
+                block=block.loc[exact]
+            if block.ts.duplicated().any():
+                canonical=block.drop_duplicates()
+                if canonical.ts.duplicated().any():
+                    raise ValueError("conflicting payloads at the same timestamp for the same instrument")
+                k="identical_source_rows_collapsed"
+                COUNTS[k]=COUNTS.get(k,0)+len(block)-len(canonical)
+                block=canonical
+            ts=block.pop("ts")
+            if not ts.is_monotonic_increasing:
+                raise ValueError("non-monotone DATA timestamps for signed instrument")
             block.index=pd.DatetimeIndex(ts,name="timestamp")
             keep=(block.index>=asset.first)&(block.index<=asset.end)
             COUNTS["boundary_rows_dropped"]+=int((~keep).sum())
@@ -217,7 +276,12 @@ def enrich_minutes(marker_dict,symbol,year,minute_base):
     for layer,freq in (("L1","data"),("L2","data"),("L3","1m"),("L4","data")):
         parts=[]
         tolerance=pd.Timedelta(minutes=5 if layer=="L1" else 1)
-        for asset in _assets(marker_dict,symbol,layer,year,freq):
+        try:
+            assets=_assets(marker_dict,symbol,layer,year,freq)
+        except SourceOverlap as exc:
+            LAYER_GAPS.append({"symbol":symbol,"year":year,"layer":layer,"reason":str(exc)[:240]})
+            assets=[]
+        for asset in assets:
             if asset.end+pd.Timedelta(milliseconds=1)<first-tolerance or asset.first>last:
                 continue
             verified=[]
@@ -228,6 +292,11 @@ def enrich_minutes(marker_dict,symbol,year,minute_base):
                         data.index+=pd.Timedelta(minutes=1)
                         data=data.drop(columns=[c for c in data if c in out],errors="ignore")
                     verified.append(data)
+            except SourceOverlap as exc:
+                LAYER_GAPS.append({"symbol":symbol,"year":year,"layer":layer,
+                                   "asset":asset.url,"sha256":asset.digest,"reason":str(exc)[:240]})
+                parts.clear()
+                break
             except (ValueError,OSError,requests.RequestException) as exc:
                 # Invalid optional data never enters the feature grid. Preserve
                 # the source digest and gap; minute-price events remain usable.

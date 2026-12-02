@@ -496,7 +496,7 @@ def reduce(plan, output):
                     f"Full raw-input checks for the top candidate rows: {raw_top}/{len(pre_shift)}.\n\n")
             txt += ("FEATURE_REGISTRY.csv contains global multiplicity-adjusted results. "
                     "REVERSAL_ATLAS_FULL.parquet contains coin-year metrics and valid-fold counts. "
-                    "REVERSAL_ATLAS_TOP.csv lists up to 100 verified survivors in stability order. "
+                    "REVERSAL_ATLAS_TOP.csv lists up to 100 measured shift-surviving rows in stability order; qualified_keep identifies rows passing all registered gates. "
                     "ATTACK_TOP50_SHIFT.csv is the pre-exclusion ranking for the shift test. "
                     "PIT_FOLLOWUP.csv lists candidates still awaiting direct truncated-input checks.\n")
             (output/"REVERSAL_ATLAS.md").write_text(txt, encoding="utf-8")
