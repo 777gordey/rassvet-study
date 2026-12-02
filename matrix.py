@@ -16,7 +16,8 @@ from ingest import put
 from sealed_data import SEAL, guard, COUNTS, available, archive
 from study_features import FRAMES, closed_bars, _groups
 from study_fast import feature_frame
-from study_events import ZIGZAG, swing_events, cusum_events, barrier_labels, label_events
+from study_events import ZIGZAG, swing_events, cusum_events, label_events
+from study_fast_paths import barrier_labels
 
 CACHE=Path("scratch")
 REPO="777gordey/rassvet-study"
